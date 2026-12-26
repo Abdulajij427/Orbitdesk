@@ -1,52 +1,226 @@
-"use client";
+'use client';
 
-import { useEffect, useState } from "react";
-import { BookOpen, FileText, MoreHorizontal, Plus, Search, Sparkles, UploadCloud, X } from "lucide-react";
-import { AppShell } from "./app-shell";
-import { createArticle, getArticles, type Article } from "@/lib/api";
-
-type Doc = { name: string; size: string; updated: string; status: "Indexed" | "Processing"; };
-const initialDocs: Doc[] = [
-  { name: "Refund & Returns Policy.pdf", size: "2.4 MB", updated: "Today, 10:42 AM", status: "Indexed" },
-  { name: "Shipping Guidelines.pdf", size: "1.8 MB", updated: "Yesterday, 4:15 PM", status: "Indexed" },
-  { name: "Product Warranty Handbook.pdf", size: "3.1 MB", updated: "Dec 18, 2026", status: "Indexed" },
-  { name: "Frequently Asked Questions.docx", size: "840 KB", updated: "Dec 15, 2026", status: "Indexed" }
-];
+import { useEffect, useState } from 'react';
+import { FileText, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { AppShell } from '@/components/app-shell';
+import {
+  Article,
+  createArticle,
+  deleteArticle,
+  getArticles,
+  reindexArticle,
+  uploadKnowledgeFile,
+} from '@/lib/api';
 
 export function KnowledgePage() {
-  const [docs, setDocs] = useState<Doc[]>(initialDocs);
-  const [search, setSearch] = useState("");
-  const [title, setTitle] = useState(""); const [body, setBody] = useState(""); const [notice, setNotice] = useState("");
-  useEffect(() => { getArticles().then((items: Article[]) => setDocs(items.map(a => ({name:a.title, size:`${a.body.length} characters`, updated:new Date(a.updated_at).toLocaleDateString(), status:'Indexed'})))).catch(()=>setNotice('Start the API to save your private knowledge.')) }, []);
-  async function saveArticle(e: React.FormEvent) { e.preventDefault(); try { const article = await createArticle({title, body}); setDocs(current => [{name:article.title,size:`${article.body.length} characters`,updated:'Just now',status:'Indexed'},...current]); setTitle('');setBody('');setNotice('Article added to your AI knowledge base.'); } catch { setNotice('Could not save article. Please sign in and try again.'); } }
+  const [articles, setArticles] = useState<Article[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const [file, setFile] = useState<File | null>(null);
+  const [fileTitle, setFileTitle] = useState('');
+  const [uploading, setUploading] = useState(false);
+
+  const [title, setTitle] = useState('');
+  const [body, setBody] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  async function loadArticles() {
+    setLoading(true);
+    setError('');
+    try {
+      setArticles(await getArticles());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load knowledge base.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadArticles();
+  }, []);
+
+  async function handleFileUpload(e: React.FormEvent) {
+    e.preventDefault();
+    if (!file) return;
+    setUploading(true);
+    setError('');
+    try {
+      await uploadKnowledgeFile(file, fileTitle);
+      setFile(null);
+      setFileTitle('');
+      await loadArticles();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleCreateText(e: React.FormEvent) {
+    e.preventDefault();
+    if (!title.trim() || !body.trim()) return;
+    setSaving(true);
+    setError('');
+    try {
+      await createArticle({ title: title.trim(), body: body.trim() });
+      setTitle('');
+      setBody('');
+      await loadArticles();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save article.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleReindex(id: string) {
+    setError('');
+    try {
+      await reindexArticle(id);
+      await loadArticles();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Reindex failed.');
+    }
+  }
+
+  async function handleDelete(id: string) {
+    setError('');
+    try {
+      await deleteArticle(id);
+      setArticles((prev) => prev.filter((item) => item.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed.');
+    }
+  }
 
   return (
-    <AppShell title="Knowledge base" subtitle="Give your AI assistant trusted company knowledge to answer from.">
-      <div className="knowledge-banner">
-        <div className="knowledge-banner-icon"><Sparkles size={22}/></div>
-        <div><strong>Your AI learns from your content</strong><p>Add policies, product guides, and FAQs to your organization’s private retrieval context. AI drafts only use articles from your workspace.</p></div>
-      </div>
-      <div className="knowledge-grid">
-        <section className="panel upload-panel">
-          <div className="upload-icon"><UploadCloud size={25}/></div>
-          <h2>Add a knowledge article</h2><p>Use clear titles and accurate answers for stronger AI suggestions.</p>
-          <form className="knowledge-form" onSubmit={saveArticle}><input required placeholder="Article title" value={title} onChange={e=>setTitle(e.target.value)}/><textarea required placeholder="Write the policy, FAQ, or guidance…" value={body} onChange={e=>setBody(e.target.value)}/><button className="button button-primary"><Plus size={15}/> Save article</button></form>
-        </section>
-        <section className="panel knowledge-tip">
-          <span className="tip-icon"><BookOpen size={19}/></span>
-          <h3>Tips for better AI answers</h3>
-          <ul><li>Keep policies up to date.</li><li>Use clear headings and short sections.</li><li>Upload separate files for different topics.</li><li>Remove outdated or duplicate documents.</li></ul>
-        </section>
-      </div>
-      {notice && <p className="api-notice">{notice}</p>}
-      <section className="panel documents-panel">
-        <div className="panel-header"><div><h2>Company documents <span className="count-pill">{docs.length}</span></h2><p>Documents available to your AI assistant</p></div><label className="table-search"><Search size={15}/><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search documents..."/></label></div>
-        <div className="document-list">
-          {docs.filter((doc) => doc.name.toLowerCase().includes(search.toLowerCase())).map((doc) => <div className="document-row" key={doc.name}>
-            <span className="file-icon"><FileText size={19}/></span><div className="document-copy"><strong>{doc.name}</strong><span>{doc.size} · Updated {doc.updated}</span></div><span className={`doc-status ${doc.status === "Indexed" ? "indexed" : "processing"}`}><i/>{doc.status}</span><button className="icon-button subtle-button" aria-label={`More options for ${doc.name}`}><MoreHorizontal size={17}/></button>
-          </div>)}
+    <AppShell
+      title="Knowledge Base"
+      subtitle="Upload PDF, DOCX, or TXT files or add manual articles to power cited AI replies."
+    >
+      <div className="od-stack">
+        {error && <div className="od-error">{error}</div>}
+
+        <div className="od-grid-2">
+          <form onSubmit={handleFileUpload} className="od-card od-stack">
+            <div className="od-actions">
+              <Upload size={17} color="#818cf8" />
+              <strong>Upload Document (PDF / DOCX / TXT)</strong>
+            </div>
+            <input
+              type="text"
+              className="od-input"
+              value={fileTitle}
+              onChange={(e) => setFileTitle(e.target.value)}
+              placeholder="Custom title (optional)"
+            />
+            <input
+              type="file"
+              accept=".pdf,.docx,.txt,.md"
+              className="od-input"
+              onChange={(e) => setFile(e.target.files?.[0] || null)}
+            />
+            <div>
+              <button type="submit" className="button button-primary" disabled={!file || uploading}>
+                {uploading ? 'Extracting & indexing...' : 'Upload & Index'}
+              </button>
+            </div>
+          </form>
+
+          <form onSubmit={handleCreateText} className="od-card od-stack">
+            <div className="od-actions">
+              <FileText size={17} color="#818cf8" />
+              <strong>Add Text Article</strong>
+            </div>
+            <input
+              required
+              type="text"
+              className="od-input"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Article title"
+            />
+            <textarea
+              required
+              rows={4}
+              className="od-textarea"
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+              placeholder="Paste refund policy, FAQ, or troubleshooting guide..."
+            />
+            <div>
+              <button type="submit" className="button button-secondary" disabled={saving}>
+                {saving ? 'Indexing...' : 'Save & Index Article'}
+              </button>
+            </div>
+          </form>
         </div>
-      </section>
+
+        <div className="od-card od-table-wrap">
+          <table className="od-table">
+            <thead>
+              <tr>
+                <th>Title</th>
+                <th>Type</th>
+                <th>Status</th>
+                <th>Chunks</th>
+                <th style={{ textAlign: 'right' }}>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', padding: 28 }}>
+                    Loading knowledge documents...
+                  </td>
+                </tr>
+              ) : articles.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', padding: 28, opacity: 0.7 }}>
+                    No documents yet. Upload a PDF/DOCX/TXT file or add an article above.
+                  </td>
+                </tr>
+              ) : (
+                articles.map((article) => (
+                  <tr key={article.id}>
+                    <td>
+                      <strong>{article.title}</strong>
+                      {article.error_message && (
+                        <div style={{ color: '#fb7185', fontSize: 12 }}>{article.error_message}</div>
+                      )}
+                    </td>
+                    <td className="od-muted" style={{ textTransform: 'uppercase' }}>{article.source_type}</td>
+                    <td><span className={`od-badge ${article.status}`}>{article.status}</span></td>
+                    <td>{article.chunk_count}</td>
+                    <td style={{ textAlign: 'right' }}>
+                      <div className="od-actions" style={{ justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="od-icon-btn"
+                          onClick={() => handleReindex(article.id)}
+                          title="Reindex"
+                        >
+                          <RefreshCw size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          className="od-icon-btn danger"
+                          onClick={() => handleDelete(article.id)}
+                          title="Delete"
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </AppShell>
   );
 }

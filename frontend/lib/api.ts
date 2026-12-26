@@ -1,5 +1,20 @@
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api';
 
+export type UserProfile = {
+  user: {
+    id: number;
+    username: string;
+    email: string;
+    first_name: string;
+    last_name: string;
+  };
+  organization: {
+    id: string;
+    name: string;
+    slug: string;
+  } | null;
+};
+
 export type Message = {
   id: string;
   author: number | null;
@@ -72,6 +87,12 @@ export function token(): string | null {
   return window.localStorage.getItem('orbitdesk_token');
 }
 
+export function logout() {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem('orbitdesk_token');
+  window.location.href = '/auth';
+}
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const authToken = token();
   const isFormData = options.body instanceof FormData;
@@ -85,6 +106,14 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     ...options,
     headers,
   });
+
+  if (res.status === 401 && typeof window !== 'undefined') {
+    window.localStorage.removeItem('orbitdesk_token');
+    if (window.location.pathname !== '/auth') {
+      window.location.href = '/auth';
+    }
+    throw new Error('Session expired. Please sign in again.');
+  }
 
   if (!res.ok) {
     const text = await res.text();
@@ -102,6 +131,8 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   return res.json() as Promise<T>;
 }
 
+export const getMe = () => api<UserProfile>('/me/');
+
 export const getDashboard = () =>
   api<{
     total_tickets: number;
@@ -114,9 +145,7 @@ export const getDashboard = () =>
   }>('/dashboard/');
 
 export const getAgents = () => api<Agent[]>('/agents/');
-
 export const getTickets = (query = '') => api<Ticket[]>(`/tickets/${query}`);
-
 export const getTicket = (id: string) => api<Ticket>(`/tickets/${id}/`);
 
 export const createTicket = (data: {

@@ -3,6 +3,7 @@ from django.contrib.auth import get_user_model
 from django.db.models import Q
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -89,6 +90,8 @@ class TicketViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         org = organization_for(self.request.user)
+        if not org:
+            raise ValidationError({'detail': 'No organization found for this user.'})
         ticket = serializer.save(organization=org, assignee=self.request.user)
         initial_body = self.request.data.get('body', '').strip()
         if initial_body:
@@ -98,7 +101,6 @@ class TicketViewSet(viewsets.ModelViewSet):
         org = organization_for(self.request.user)
         assignee = serializer.validated_data.get('assignee')
         if assignee and not Membership.objects.filter(organization=org, user=assignee).exists():
-            from rest_framework.exceptions import ValidationError
             raise ValidationError({'assignee': 'Assignee must belong to your organization.'})
         serializer.save()
 
@@ -150,12 +152,17 @@ class ArticleViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         org = organization_for(self.request.user)
+        if not org:
+            raise ValidationError({'detail': 'No organization found for this user.'})
         article = serializer.save(organization=org, source_type=KnowledgeArticle.SOURCE_TEXT)
         index_article(article)
 
     @action(detail=False, methods=['post'], parser_classes=[MultiPartParser, FormParser])
     def upload(self, request):
         org = organization_for(request.user)
+        if not org:
+            return Response({'detail': 'No organization found for this user.'}, status=status.HTTP_400_BAD_REQUEST)
+
         uploaded = request.FILES.get('file')
         if not uploaded:
             return Response({'detail': 'Please attach a PDF, DOCX, or TXT file.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -198,6 +205,7 @@ def dashboard(request):
     org = organization_for(request.user)
     if not org:
         return Response({
+            'total_tickets': 0,
             'open_tickets': 0,
             'pending_tickets': 0,
             'resolved_tickets': 0,
@@ -208,6 +216,7 @@ def dashboard(request):
 
     qs = Ticket.objects.filter(organization=org)
     return Response({
+        'total_tickets': qs.count(),
         'open_tickets': qs.filter(status=Ticket.STATUS_OPEN).count(),
         'pending_tickets': qs.filter(status=Ticket.STATUS_PENDING).count(),
         'resolved_tickets': qs.filter(status=Ticket.STATUS_RESOLVED).count(),

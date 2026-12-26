@@ -23,6 +23,10 @@ def _openai_client():
     if not api_key:
         return None
     from openai import OpenAI
+
+    base_url = getattr(settings, 'OPENAI_BASE_URL', '') or os.getenv('OPENAI_BASE_URL', '')
+    if base_url:
+        return OpenAI(api_key=api_key, base_url=base_url)
     return OpenAI(api_key=api_key)
 
 
@@ -68,16 +72,19 @@ def chunk_text(text: str, chunk_size: int = 900, overlap: int = 150) -> List[str
 
 def _embed_texts(texts: List[str]) -> List[List[float]]:
     client = _openai_client()
-    if not client or not texts:
+    model = (getattr(settings, 'OPENAI_EMBEDDING_MODEL', '') or os.getenv('OPENAI_EMBEDDING_MODEL', '')).strip()
+    if not client or not texts or not model:
         return [[] for _ in texts]
 
-    model = getattr(settings, 'OPENAI_EMBEDDING_MODEL', 'text-embedding-3-small')
     embeddings: List[List[float]] = []
     batch_size = 64
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
-        response = client.embeddings.create(model=model, input=batch)
-        embeddings.extend([item.embedding for item in response.data])
+    try:
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i:i + batch_size]
+            response = client.embeddings.create(model=model, input=batch)
+            embeddings.extend([item.embedding for item in response.data])
+    except Exception:
+        return [[] for _ in texts]
     return embeddings
 
 
@@ -157,13 +164,14 @@ def retrieve_relevant_chunks(organization, query: str, top_k: int = 4) -> Tuple[
 
     if client and has_embeddings:
         q_emb = _embed_texts([query])[0]
-        scored = [
-            (chunk, _cosine_similarity(q_emb, chunk.embedding))
-            for chunk in chunks
-            if chunk.embedding
-        ]
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[:top_k], 'vector'
+        if q_emb:
+            scored = [
+                (chunk, _cosine_similarity(q_emb, chunk.embedding))
+                for chunk in chunks
+                if chunk.embedding
+            ]
+            scored.sort(key=lambda item: item[1], reverse=True)
+            return scored[:top_k], 'vector'
 
     scored = [(chunk, _keyword_score(query, f'{chunk.article.title} {chunk.content}')) for chunk in chunks]
     scored.sort(key=lambda item: item[1], reverse=True)
@@ -198,12 +206,13 @@ def generate_cited_reply(ticket: Ticket, user=None) -> AIReplyLog:
     confidence = round(min(max(float(top_score), 0.15 if ranked_chunks else 0.1), 0.98), 2)
 
     client = _openai_client()
-    model_name = getattr(settings, 'OPENAI_MODEL', 'gpt-4o-mini')
+    model_name = getattr(settings, 'OPENAI_MODEL', '') or os.getenv('OPENAI_MODEL', 'llama-3.3-70b-versatile')
     draft = ''
     source_mode = 'fallback'
 
     if client:
         source_mode = 'openai'
+        context_text = '\n\n'.join(context_blocks) if context_blocks else 'No matching knowledge base sources found.'
         system_prompt = (
             'You are OrbitDesk, a concise and empathetic customer support assistant. '
             'Draft a ready-to-send reply to the customer using ONLY the provided knowledge base sources. '
@@ -213,8 +222,7 @@ def generate_cited_reply(ticket: Ticket, user=None) -> AIReplyLog:
         )
         user_prompt = (
             f'Customer Ticket:\n{query}\n\n'
-            f'Knowledge Base Context:\n'
-            f'{"\n\n".join(context_blocks) if context_blocks else "No matching knowledge base sources found."}'
+            f'Knowledge Base Context:\n{context_text}'
         )
         try:
             completion = client.chat.completions.create(
