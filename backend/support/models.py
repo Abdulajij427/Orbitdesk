@@ -7,6 +7,8 @@ class Organization(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=160)
     slug = models.SlugField(max_length=180, unique=True)
+    timezone = models.CharField(max_length=64, default='Asia/Kolkata')
+    ai_reply_limit = models.PositiveIntegerField(default=1000)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -15,9 +17,11 @@ class Organization(models.Model):
 
 class Membership(models.Model):
     ROLE_OWNER = 'owner'
+    ROLE_ADMIN = 'admin'
     ROLE_AGENT = 'agent'
     ROLE_CHOICES = [
         (ROLE_OWNER, 'Owner'),
+        (ROLE_ADMIN, 'Admin'),
         (ROLE_AGENT, 'Agent'),
     ]
 
@@ -30,6 +34,43 @@ class Membership(models.Model):
 
     def __str__(self):
         return f'{self.user} @ {self.organization} ({self.role})'
+
+
+class TeamInvitation(models.Model):
+    STATUS_PENDING = 'pending'
+    STATUS_ACCEPTED = 'accepted'
+    STATUS_REVOKED = 'revoked'
+    STATUS_CHOICES = [
+        (STATUS_PENDING, 'Pending'),
+        (STATUS_ACCEPTED, 'Accepted'),
+        (STATUS_REVOKED, 'Revoked'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='invitations')
+    name = models.CharField(max_length=160, blank=True, default='')
+    email = models.EmailField()
+    role = models.CharField(
+        max_length=20,
+        choices=[(Membership.ROLE_ADMIN, 'Admin'), (Membership.ROLE_AGENT, 'Agent')],
+        default=Membership.ROLE_AGENT,
+    )
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    invited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='sent_invitations',
+    )
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.email} -> {self.organization} ({self.status})'
 
 
 class Ticket(models.Model):

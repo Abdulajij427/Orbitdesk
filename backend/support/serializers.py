@@ -2,7 +2,15 @@ from django.contrib.auth import get_user_model
 from django.utils.text import slugify
 from rest_framework import serializers
 
-from .models import AIReplyLog, KnowledgeArticle, Membership, Message, Organization, Ticket
+from .models import (
+    AIReplyLog,
+    KnowledgeArticle,
+    Membership,
+    Message,
+    Organization,
+    TeamInvitation,
+    Ticket,
+)
 
 User = get_user_model()
 
@@ -13,24 +21,86 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ['id', 'username', 'email', 'first_name', 'last_name']
 
 
+class OrganizationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Organization
+        fields = ['id', 'name', 'slug', 'timezone', 'ai_reply_limit', 'created_at']
+        read_only_fields = ['id', 'created_at']
+
+    def validate_name(self, value):
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError('Workspace name cannot be empty.')
+        return cleaned
+
+    def validate_slug(self, value):
+        cleaned = slugify(value)
+        if not cleaned:
+            raise serializers.ValidationError('Enter a valid workspace URL slug.')
+        qs = Organization.objects.filter(slug=cleaned)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError('This workspace URL is already taken.')
+        return cleaned
+
+
 class AgentSerializer(serializers.ModelSerializer):
     name = serializers.SerializerMethodField()
     role = serializers.SerializerMethodField()
+    membership_id = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ['id', 'name', 'email', 'role']
+        fields = ['id', 'name', 'email', 'role', 'membership_id']
 
     def get_name(self, obj):
         full = f'{obj.first_name} {obj.last_name}'.strip()
         return full or obj.username or obj.email
 
-    def get_role(self, obj):
+    def _membership(self, obj):
         org = self.context.get('organization')
         if not org:
-            return Membership.ROLE_AGENT
-        membership = obj.memberships.filter(organization=org).first()
+            return None
+        return obj.memberships.filter(organization=org).first()
+
+    def get_role(self, obj):
+        membership = self._membership(obj)
         return membership.role if membership else Membership.ROLE_AGENT
+
+    def get_membership_id(self, obj):
+        membership = self._membership(obj)
+        return membership.id if membership else None
+
+
+class TeamInvitationSerializer(serializers.ModelSerializer):
+    invited_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TeamInvitation
+        fields = ['id', 'name', 'email', 'role', 'token', 'status', 'invited_by_name', 'created_at']
+        read_only_fields = fields
+
+    def get_invited_by_name(self, obj):
+        if not obj.invited_by:
+            return None
+        full = f'{obj.invited_by.first_name} {obj.invited_by.last_name}'.strip()
+        return full or obj.invited_by.username or obj.invited_by.email
+
+
+class TeamInviteCreateSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=160, required=False, allow_blank=True)
+    email = serializers.EmailField()
+    role = serializers.ChoiceField(
+        choices=[Membership.ROLE_AGENT, Membership.ROLE_ADMIN],
+        default=Membership.ROLE_AGENT,
+    )
+    password = serializers.CharField(
+        write_only=True,
+        min_length=8,
+        required=False,
+        allow_blank=True,
+    )
 
 
 class SignupSerializer(serializers.Serializer):
@@ -40,9 +110,9 @@ class SignupSerializer(serializers.Serializer):
     organization = serializers.CharField(max_length=160)
 
     def validate_email(self, value):
-        if User.objects.filter(email=value).exists():
+        if User.objects.filter(email=value.lower()).exists():
             raise serializers.ValidationError('A user with this email already exists.')
-        return value
+        return value.lower()
 
     def create(self, validated_data):
         name_parts = validated_data['name'].strip().split(' ', 1)
@@ -65,7 +135,7 @@ class SignupSerializer(serializers.Serializer):
             counter += 1
             slug = f'{base_slug}-{counter}'
 
-        org = Organization.objects.create(name=validated_data['organization'], slug=slug)
+        org = Organization.objects.create(name=validated_data['organization'].strip(), slug=slug)
         Membership.objects.create(organization=org, user=user, role=Membership.ROLE_OWNER)
         return user
 

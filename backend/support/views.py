@@ -1,22 +1,32 @@
 import os
 from django.contrib.auth import get_user_model
-from django.db.models import Q
+from django.db.models import Case, IntegerField, Q, Value, When
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import AIReplyLog, KnowledgeArticle, Membership, Message, Ticket
+from .models import (
+    AIReplyLog,
+    KnowledgeArticle,
+    Membership,
+    Message,
+    TeamInvitation,
+    Ticket,
+)
 from .rag import generate_cited_reply, index_article
 from .serializers import (
     AIReplyLogSerializer,
     AgentSerializer,
     ArticleSerializer,
     MessageSerializer,
+    OrganizationSerializer,
     SignupSerializer,
+    TeamInvitationSerializer,
+    TeamInviteCreateSerializer,
     TicketSerializer,
     UserSerializer,
 )
@@ -24,9 +34,37 @@ from .serializers import (
 User = get_user_model()
 
 
+def membership_for(user):
+    return Membership.objects.select_related('organization').filter(user=user).first()
+
+
 def organization_for(user):
-    membership = Membership.objects.select_related('organization').filter(user=user).first()
+    membership = membership_for(user)
     return membership.organization if membership else None
+
+
+def require_org_manager(user):
+    membership = membership_for(user)
+    if not membership:
+        raise ValidationError({'detail': 'No organization found for this user.'})
+    if membership.role not in (Membership.ROLE_OWNER, Membership.ROLE_ADMIN):
+        raise PermissionDenied('Only workspace owners or admins can perform this action.')
+    return membership.organization, membership
+
+
+def ordered_org_users(org):
+    role_rank = Case(
+        When(memberships__role=Membership.ROLE_OWNER, then=Value(0)),
+        When(memberships__role=Membership.ROLE_ADMIN, then=Value(1)),
+        default=Value(2),
+        output_field=IntegerField(),
+    )
+    return (
+        User.objects.filter(memberships__organization=org)
+        .annotate(role_rank=role_rank)
+        .order_by('role_rank', 'first_name', 'email')
+        .distinct()
+    )
 
 
 class SignupView(APIView):
@@ -47,14 +85,82 @@ class SignupView(APIView):
         )
 
 
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def accept_invite(request):
+    invite_token = (request.data.get('token') or '').strip()
+    name = (request.data.get('name') or '').strip()
+    password = request.data.get('password') or ''
+
+    if not invite_token:
+        return Response({'detail': 'Invite token is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    invite = (
+        TeamInvitation.objects.select_related('organization')
+        .filter(token=invite_token, status=TeamInvitation.STATUS_PENDING)
+        .first()
+    )
+    if not invite:
+        return Response({'detail': 'Invalid or expired invitation.'}, status=status.HTTP_404_NOT_FOUND)
+
+    email = invite.email.lower()
+    user = User.objects.filter(email=email).first()
+    if not user:
+        if len(password) < 8:
+            return Response({'detail': 'Password must be at least 8 characters.'}, status=status.HTTP_400_BAD_REQUEST)
+        full_name = name or invite.name or email.split('@')[0]
+        parts = full_name.split(' ', 1)
+        user = User.objects.create_user(
+            username=email,
+            email=email,
+            password=password,
+            first_name=parts[0],
+            last_name=parts[1] if len(parts) > 1 else '',
+        )
+
+    Membership.objects.get_or_create(
+        organization=invite.organization,
+        user=user,
+        defaults={'role': invite.role},
+    )
+    invite.status = TeamInvitation.STATUS_ACCEPTED
+    invite.save(update_fields=['status'])
+
+    refresh = RefreshToken.for_user(user)
+    return Response({
+        'user': UserSerializer(user).data,
+        'organization': OrganizationSerializer(invite.organization).data,
+        'access': str(refresh.access_token),
+        'refresh': str(refresh),
+    })
+
+
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
 def me(request):
-    org = organization_for(request.user)
+    membership = membership_for(request.user)
+    org = membership.organization if membership else None
     return Response({
         'user': UserSerializer(request.user).data,
-        'organization': {'id': str(org.id), 'name': org.name, 'slug': org.slug} if org else None,
+        'role': membership.role if membership else Membership.ROLE_AGENT,
+        'organization': OrganizationSerializer(org).data if org else None,
     })
+
+
+@api_view(['GET', 'PATCH'])
+@permission_classes([permissions.IsAuthenticated])
+def organization_settings(request):
+    if request.method == 'GET':
+        org = organization_for(request.user)
+        if not org:
+            return Response({'detail': 'No organization found.'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(OrganizationSerializer(org).data)
+
+    org, _ = require_org_manager(request.user)
+    serializer = OrganizationSerializer(org, data=request.data, partial=True)
+    serializer.is_valid(raise_exception=True)
+    serializer.save()
+    return Response(serializer.data)
 
 
 @api_view(['GET'])
@@ -63,8 +169,167 @@ def agents(request):
     org = organization_for(request.user)
     if not org:
         return Response([])
-    users = User.objects.filter(memberships__organization=org).distinct()
+    users = ordered_org_users(org)
     return Response(AgentSerializer(users, many=True, context={'organization': org}).data)
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def team_overview(request):
+    org = organization_for(request.user)
+    if not org:
+        return Response({'members': [], 'invitations': []})
+
+    users = ordered_org_users(org)
+    invitations = TeamInvitation.objects.filter(
+        organization=org,
+        status=TeamInvitation.STATUS_PENDING,
+    ).select_related('invited_by')
+
+    return Response({
+        'members': AgentSerializer(users, many=True, context={'organization': org}).data,
+        'invitations': TeamInvitationSerializer(invitations, many=True).data,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def team_invite(request):
+    org, actor_membership = require_org_manager(request.user)
+    serializer = TeamInviteCreateSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+
+    email = serializer.validated_data['email'].lower()
+    name = (serializer.validated_data.get('name') or '').strip()
+    role = serializer.validated_data['role']
+    password = (serializer.validated_data.get('password') or '').strip()
+
+    if role == Membership.ROLE_ADMIN and actor_membership.role != Membership.ROLE_OWNER:
+        raise PermissionDenied('Only workspace owners can invite admins.')
+
+    existing_user = User.objects.filter(email=email).first()
+    if existing_user:
+        if Membership.objects.filter(organization=org, user=existing_user).exists():
+            return Response({'detail': 'This person is already a member of your workspace.'}, status=status.HTTP_400_BAD_REQUEST)
+        Membership.objects.create(organization=org, user=existing_user, role=role)
+        TeamInvitation.objects.filter(
+            organization=org, email=email, status=TeamInvitation.STATUS_PENDING
+        ).update(status=TeamInvitation.STATUS_ACCEPTED)
+        return Response({
+            'mode': 'added_existing',
+            'member': AgentSerializer(existing_user, context={'organization': org}).data,
+        }, status=status.HTTP_201_CREATED)
+
+    # If a temporary password is provided, create account immediately
+    if password:
+        full_name = name or email.split('@')[0]
+        parts = full_name.split(' ', 1)
+        new_user = User.objects.create_user(
+            username=email,
+            email=email,
+            password=password,
+            first_name=parts[0],
+            last_name=parts[1] if len(parts) > 1 else '',
+        )
+        Membership.objects.create(organization=org, user=new_user, role=role)
+        TeamInvitation.objects.filter(
+            organization=org, email=email, status=TeamInvitation.STATUS_PENDING
+        ).update(status=TeamInvitation.STATUS_ACCEPTED)
+        return Response({
+            'mode': 'created_account',
+            'member': AgentSerializer(new_user, context={'organization': org}).data,
+        }, status=status.HTTP_201_CREATED)
+
+    # Otherwise create a pending invitation with shareable token
+    existing_invite = TeamInvitation.objects.filter(
+        organization=org,
+        email=email,
+        status=TeamInvitation.STATUS_PENDING,
+    ).first()
+    if existing_invite:
+        existing_invite.role = role
+        if name:
+            existing_invite.name = name
+        existing_invite.save(update_fields=['role', 'name'])
+        return Response({
+            'mode': 'invited',
+            'invitation': TeamInvitationSerializer(existing_invite).data,
+        })
+
+    invite = TeamInvitation.objects.create(
+        organization=org,
+        name=name,
+        email=email,
+        role=role,
+        invited_by=request.user,
+    )
+    return Response({
+        'mode': 'invited',
+        'invitation': TeamInvitationSerializer(invite).data,
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['PATCH', 'DELETE'])
+@permission_classes([permissions.IsAuthenticated])
+def team_member_detail(request, user_id):
+    org, actor_membership = require_org_manager(request.user)
+    target_membership = (
+        Membership.objects.select_related('user')
+        .filter(organization=org, user_id=user_id)
+        .first()
+    )
+    if not target_membership:
+        return Response({'detail': 'Team member not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    owner_count = Membership.objects.filter(organization=org, role=Membership.ROLE_OWNER).count()
+
+    if request.method == 'PATCH':
+        new_role = request.data.get('role')
+        valid_roles = [Membership.ROLE_OWNER, Membership.ROLE_ADMIN, Membership.ROLE_AGENT]
+        if new_role not in valid_roles:
+            return Response({'detail': 'Invalid role. Choose owner, admin, or agent.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if actor_membership.role != Membership.ROLE_OWNER and (
+            target_membership.role == Membership.ROLE_OWNER or new_role == Membership.ROLE_OWNER
+        ):
+            raise PermissionDenied('Only workspace owners can manage owner roles.')
+
+        if target_membership.role == Membership.ROLE_OWNER and new_role != Membership.ROLE_OWNER and owner_count <= 1:
+            return Response({'detail': 'You cannot demote the last workspace owner.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        target_membership.role = new_role
+        target_membership.save(update_fields=['role'])
+        return Response(AgentSerializer(target_membership.user, context={'organization': org}).data)
+
+    # DELETE member
+    if target_membership.role == Membership.ROLE_OWNER:
+        if actor_membership.role != Membership.ROLE_OWNER:
+            raise PermissionDenied('Only workspace owners can remove another owner.')
+        if owner_count <= 1:
+            return Response({'detail': 'You cannot remove the last workspace owner.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if target_membership.user_id == request.user.id and owner_count <= 1 and actor_membership.role == Membership.ROLE_OWNER:
+        return Response({'detail': 'Transfer ownership before removing yourself.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    Ticket.objects.filter(organization=org, assignee=target_membership.user).update(assignee=None)
+    target_membership.delete()
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@api_view(['DELETE'])
+@permission_classes([permissions.IsAuthenticated])
+def team_invitation_revoke(request, invite_id):
+    org, _ = require_org_manager(request.user)
+    invite = TeamInvitation.objects.filter(
+        id=invite_id,
+        organization=org,
+        status=TeamInvitation.STATUS_PENDING,
+    ).first()
+    if not invite:
+        return Response({'detail': 'Pending invitation not found.'}, status=status.HTTP_404_NOT_FOUND)
+    invite.status = TeamInvitation.STATUS_REVOKED
+    invite.save(update_fields=['status'])
+    return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class TicketViewSet(viewsets.ModelViewSet):
@@ -210,17 +475,52 @@ def dashboard(request):
             'pending_tickets': 0,
             'resolved_tickets': 0,
             'closed_tickets': 0,
+            'unassigned_tickets': 0,
             'ai_assisted_replies': 0,
+            'ai_reply_limit': 1000,
+            'ai_helpful_count': 0,
+            'ai_downvote_count': 0,
+            'resolution_rate': 0,
+            'team_count': 0,
+            'pending_invites_count': 0,
+            'article_count': 0,
+            'priority_breakdown': {'low': 0, 'medium': 0, 'high': 0, 'urgent': 0},
             'recent_tickets': [],
         })
 
     qs = Ticket.objects.filter(organization=org)
+    total = qs.count()
+    resolved = qs.filter(status=Ticket.STATUS_RESOLVED).count()
+    closed = qs.filter(status=Ticket.STATUS_CLOSED).count()
+    ai_qs = AIReplyLog.objects.filter(organization=org)
+
     return Response({
-        'total_tickets': qs.count(),
+        'total_tickets': total,
         'open_tickets': qs.filter(status=Ticket.STATUS_OPEN).count(),
         'pending_tickets': qs.filter(status=Ticket.STATUS_PENDING).count(),
-        'resolved_tickets': qs.filter(status=Ticket.STATUS_RESOLVED).count(),
-        'closed_tickets': qs.filter(status=Ticket.STATUS_CLOSED).count(),
-        'ai_assisted_replies': AIReplyLog.objects.filter(organization=org).count(),
+        'resolved_tickets': resolved,
+        'closed_tickets': closed,
+        'unassigned_tickets': qs.filter(
+            status__in=[Ticket.STATUS_OPEN, Ticket.STATUS_PENDING],
+            assignee__isnull=True,
+        ).count(),
+        'ai_assisted_replies': ai_qs.count(),
+        'ai_reply_limit': org.ai_reply_limit,
+        'ai_helpful_count': ai_qs.filter(rating=AIReplyLog.RATING_UP).count(),
+        'ai_downvote_count': ai_qs.filter(rating=AIReplyLog.RATING_DOWN).count(),
+        'resolution_rate': round(((resolved + closed) / total) * 100) if total else 0,
+        'team_count': Membership.objects.filter(organization=org).count(),
+        'pending_invites_count': TeamInvitation.objects.filter(
+            organization=org, status=TeamInvitation.STATUS_PENDING
+        ).count(),
+        'article_count': KnowledgeArticle.objects.filter(
+            organization=org, status=KnowledgeArticle.STATUS_INDEXED
+        ).count(),
+        'priority_breakdown': {
+            'low': qs.filter(priority=Ticket.PRIORITY_LOW).count(),
+            'medium': qs.filter(priority=Ticket.PRIORITY_MEDIUM).count(),
+            'high': qs.filter(priority=Ticket.PRIORITY_HIGH).count(),
+            'urgent': qs.filter(priority=Ticket.PRIORITY_URGENT).count(),
+        },
         'recent_tickets': TicketSerializer(qs[:5], many=True).data,
     })
