@@ -15,6 +15,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Ticket as TicketIcon,
+  Timer,
   Users,
 } from "lucide-react";
 import { AppShell } from "./app-shell";
@@ -80,6 +81,15 @@ export function Dashboard() {
   const recent = data?.recent_tickets ?? [];
   const total = data?.total_tickets ?? 0;
   const priorities = data?.priority_breakdown ?? { low: 0, medium: 0, high: 0, urgent: 0 };
+  const trend = data?.trend_7d ?? [];
+  const workload = data?.agent_workload ?? [];
+  const maxTrend = Math.max(1, ...trend.flatMap((d) => [d.created, d.resolved]));
+  const avgResLabel =
+    data?.avg_resolution_hours == null
+      ? "—"
+      : data.avg_resolution_hours < 1
+        ? `${Math.round(data.avg_resolution_hours * 60)}m`
+        : `${data.avg_resolution_hours}h`;
 
   return (
     <AppShell
@@ -145,23 +155,96 @@ export function Dashboard() {
           accent="green"
         />
         <Stat
+          label="Avg resolution"
+          value={avgResLabel}
+          foot="Resolved & closed tickets"
+          icon={Timer}
+          accent="orange"
+        />
+        <Stat
           label="AI-assisted"
           value={String(data?.ai_assisted_replies ?? "—")}
           foot={`of ${data?.ai_reply_limit ?? 1000} monthly quota`}
           icon={Sparkles}
           accent="purple"
         />
-        <Stat
-          label="Team members"
-          value={String(data?.team_count ?? "—")}
-          foot={
-            data?.pending_invites_count
-              ? `${data.pending_invites_count} pending invite(s)`
-              : "All active members"
-          }
-          icon={Users}
-          accent="blue"
-        />
+      </div>
+
+      <div className="od-metrics-row">
+        <section className="panel od-metric-card">
+          <div className="panel-header">
+            <div>
+              <h2>7-day ticket trend</h2>
+              <p>Created vs resolved tickets (live)</p>
+            </div>
+            <div className="od-legend">
+              <span><i className="dot-created" /> Created</span>
+              <span><i className="dot-resolved" /> Resolved</span>
+            </div>
+          </div>
+          <div className="od-trend-chart">
+            {trend.map((point) => (
+              <div className="od-trend-col" key={point.date} title={`${point.date}: ${point.created} created, ${point.resolved} resolved`}>
+                <div className="od-trend-bars">
+                  <span
+                    className="od-trend-bar created"
+                    style={{ height: `${Math.round((point.created / maxTrend) * 100)}%` }}
+                  />
+                  <span
+                    className="od-trend-bar resolved"
+                    style={{ height: `${Math.round((point.resolved / maxTrend) * 100)}%` }}
+                  />
+                </div>
+                <small>{point.label}</small>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="panel od-metric-card">
+          <div className="panel-header">
+            <div>
+              <h2>Agent workload</h2>
+              <p>{data?.team_count ?? 0} active members</p>
+            </div>
+            <Link href="/settings#team" className="text-link">
+              Manage <ArrowUpRight size={14} />
+            </Link>
+          </div>
+          <div className="table-wrap">
+            <table className="ticket-table od-compact-table">
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Open</th>
+                  <th>Pending</th>
+                  <th>Resolved</th>
+                </tr>
+              </thead>
+              <tbody>
+                {workload.length > 0 ? (
+                  workload.map((agent) => (
+                    <tr key={agent.id}>
+                      <td>
+                        <strong>{agent.name}</strong>
+                        <span className="od-role-mini">{agent.role}</span>
+                      </td>
+                      <td>{agent.open}</td>
+                      <td>{agent.pending}</td>
+                      <td>{agent.resolved}</td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={4} className="empty-state">
+                      No team members yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
       </div>
 
       <div className="od-metrics-row">
@@ -213,9 +296,9 @@ export function Dashboard() {
               <span>Indexed KB articles</span>
             </div>
             <div className="od-health-tile">
-              <CheckCircle2 size={17} />
-              <strong>{data?.closed_tickets ?? "—"}</strong>
-              <span>Closed tickets</span>
+              <Users size={17} />
+              <strong>{data?.team_count ?? "—"}</strong>
+              <span>Active team members</span>
             </div>
             <div className="od-health-tile good">
               <ThumbsUp size={17} />

@@ -66,6 +66,23 @@ export type TeamInvitation = {
   created_at: string;
 };
 
+export type TrendPoint = {
+  date: string;
+  label: string;
+  created: number;
+  resolved: number;
+};
+
+export type AgentWorkloadRow = {
+  id: number;
+  name: string;
+  role: Role;
+  open: number;
+  pending: number;
+  resolved: number;
+  total: number;
+};
+
 export type DashboardData = {
   total_tickets: number;
   open_tickets: number;
@@ -78,6 +95,7 @@ export type DashboardData = {
   ai_helpful_count: number;
   ai_downvote_count: number;
   resolution_rate: number;
+  avg_resolution_hours: number | null;
   team_count: number;
   pending_invites_count: number;
   article_count: number;
@@ -87,6 +105,8 @@ export type DashboardData = {
     high: number;
     urgent: number;
   };
+  trend_7d: TrendPoint[];
+  agent_workload: AgentWorkloadRow[];
   recent_tickets: Ticket[];
 };
 
