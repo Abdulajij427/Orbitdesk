@@ -4,11 +4,22 @@ from django.db import models
 
 
 class Organization(models.Model):
+    PLAN_FREE = 'free'
+    PLAN_PRO = 'pro'
+    PLAN_ENTERPRISE = 'enterprise'
+    PLAN_CHOICES = [
+        (PLAN_FREE, 'Free'),
+        (PLAN_PRO, 'Pro'),
+        (PLAN_ENTERPRISE, 'Enterprise'),
+    ]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=160)
     slug = models.SlugField(max_length=180, unique=True)
     timezone = models.CharField(max_length=64, default='Asia/Kolkata')
     ai_reply_limit = models.PositiveIntegerField(default=1000)
+    brand_color = models.CharField(max_length=20, default='#7c3aed')
+    plan_tier = models.CharField(max_length=20, choices=PLAN_CHOICES, default=PLAN_PRO)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -221,3 +232,25 @@ class AIReplyLog(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class AuditLog(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='audit_logs')
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='audit_logs',
+    )
+    action = models.CharField(max_length=80)
+    target = models.CharField(max_length=160, blank=True, default='')
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.action} ({self.organization})'

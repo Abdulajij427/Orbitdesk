@@ -4,6 +4,7 @@ from rest_framework import serializers
 
 from .models import (
     AIReplyLog,
+    AuditLog,
     KnowledgeArticle,
     Membership,
     Message,
@@ -24,7 +25,16 @@ class UserSerializer(serializers.ModelSerializer):
 class OrganizationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Organization
-        fields = ['id', 'name', 'slug', 'timezone', 'ai_reply_limit', 'created_at']
+        fields = [
+            'id',
+            'name',
+            'slug',
+            'timezone',
+            'ai_reply_limit',
+            'brand_color',
+            'plan_tier',
+            'created_at',
+        ]
         read_only_fields = ['id', 'created_at']
 
     def validate_name(self, value):
@@ -235,3 +245,18 @@ class AIReplyLogSerializer(serializers.ModelSerializer):
             'created_at',
         ]
         read_only_fields = fields
+
+
+class AuditLogSerializer(serializers.ModelSerializer):
+    actor_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AuditLog
+        fields = ['id', 'action', 'target', 'metadata', 'actor_name', 'created_at']
+        read_only_fields = fields
+
+    def get_actor_name(self, obj):
+        if not obj.actor:
+            return 'System'
+        full = f'{obj.actor.first_name} {obj.actor.last_name}'.strip()
+        return full or obj.actor.username or obj.actor.email

@@ -1,8 +1,12 @@
 import os
 from datetime import timedelta
-from django.utils import timezone
+from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.tokens import default_token_generator
 from django.db.models import Case, IntegerField, Q, Value, When
+from django.utils import timezone
+from django.utils.encoding import force_bytes, force_str
+from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -13,6 +17,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import (
     AIReplyLog,
+    AuditLog,
     KnowledgeArticle,
     Membership,
     Message,
@@ -24,6 +29,7 @@ from .serializers import (
     AIReplyLogSerializer,
     AgentSerializer,
     ArticleSerializer,
+    AuditLogSerializer,
     MessageSerializer,
     OrganizationSerializer,
     SignupSerializer,
@@ -43,6 +49,18 @@ def membership_for(user):
 def organization_for(user):
     membership = membership_for(user)
     return membership.organization if membership else None
+
+
+def log_audit(org, actor, action, target='', metadata=None):
+    if not org:
+        return
+    AuditLog.objects.create(
+        organization=org,
+        actor=actor,
+        action=action,
+        target=target,
+        metadata=metadata or {},
+    )
 
 
 def require_org_manager(user):
@@ -127,6 +145,7 @@ def accept_invite(request):
     )
     invite.status = TeamInvitation.STATUS_ACCEPTED
     invite.save(update_fields=['status'])
+    log_audit(invite.organization, user, 'team.invite_accepted', email, {'role': invite.role})
 
     refresh = RefreshToken.for_user(user)
     return Response({
@@ -162,6 +181,7 @@ def organization_settings(request):
     serializer = OrganizationSerializer(org, data=request.data, partial=True)
     serializer.is_valid(raise_exception=True)
     serializer.save()
+    log_audit(org, request.user, 'organization.updated', org.name, {'fields': list(request.data.keys())})
     return Response(serializer.data)
 
 
@@ -217,12 +237,12 @@ def team_invite(request):
         TeamInvitation.objects.filter(
             organization=org, email=email, status=TeamInvitation.STATUS_PENDING
         ).update(status=TeamInvitation.STATUS_ACCEPTED)
+        log_audit(org, request.user, 'team.member_added', email, {'role': role})
         return Response({
             'mode': 'added_existing',
             'member': AgentSerializer(existing_user, context={'organization': org}).data,
         }, status=status.HTTP_201_CREATED)
 
-    # If a temporary password is provided, create account immediately
     if password:
         full_name = name or email.split('@')[0]
         parts = full_name.split(' ', 1)
@@ -237,12 +257,12 @@ def team_invite(request):
         TeamInvitation.objects.filter(
             organization=org, email=email, status=TeamInvitation.STATUS_PENDING
         ).update(status=TeamInvitation.STATUS_ACCEPTED)
+        log_audit(org, request.user, 'team.account_created', email, {'role': role})
         return Response({
             'mode': 'created_account',
             'member': AgentSerializer(new_user, context={'organization': org}).data,
         }, status=status.HTTP_201_CREATED)
 
-    # Otherwise create a pending invitation with shareable token
     existing_invite = TeamInvitation.objects.filter(
         organization=org,
         email=email,
@@ -253,6 +273,7 @@ def team_invite(request):
         if name:
             existing_invite.name = name
         existing_invite.save(update_fields=['role', 'name'])
+        log_audit(org, request.user, 'team.invite_updated', email, {'role': role})
         return Response({
             'mode': 'invited',
             'invitation': TeamInvitationSerializer(existing_invite).data,
@@ -265,6 +286,7 @@ def team_invite(request):
         role=role,
         invited_by=request.user,
     )
+    log_audit(org, request.user, 'team.invited', email, {'role': role})
     return Response({
         'mode': 'invited',
         'invitation': TeamInvitationSerializer(invite).data,
@@ -299,11 +321,12 @@ def team_member_detail(request, user_id):
         if target_membership.role == Membership.ROLE_OWNER and new_role != Membership.ROLE_OWNER and owner_count <= 1:
             return Response({'detail': 'You cannot demote the last workspace owner.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        old_role = target_membership.role
         target_membership.role = new_role
         target_membership.save(update_fields=['role'])
+        log_audit(org, request.user, 'team.role_changed', target_membership.user.email, {'from': old_role, 'to': new_role})
         return Response(AgentSerializer(target_membership.user, context={'organization': org}).data)
 
-    # DELETE member
     if target_membership.role == Membership.ROLE_OWNER:
         if actor_membership.role != Membership.ROLE_OWNER:
             raise PermissionDenied('Only workspace owners can remove another owner.')
@@ -313,8 +336,10 @@ def team_member_detail(request, user_id):
     if target_membership.user_id == request.user.id and owner_count <= 1 and actor_membership.role == Membership.ROLE_OWNER:
         return Response({'detail': 'Transfer ownership before removing yourself.'}, status=status.HTTP_400_BAD_REQUEST)
 
+    removed_email = target_membership.user.email
     Ticket.objects.filter(organization=org, assignee=target_membership.user).update(assignee=None)
     target_membership.delete()
+    log_audit(org, request.user, 'team.member_removed', removed_email)
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -331,6 +356,7 @@ def team_invitation_revoke(request, invite_id):
         return Response({'detail': 'Pending invitation not found.'}, status=status.HTTP_404_NOT_FOUND)
     invite.status = TeamInvitation.STATUS_REVOKED
     invite.save(update_fields=['status'])
+    log_audit(org, request.user, 'team.invite_revoked', invite.email)
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -468,8 +494,6 @@ class ArticleViewSet(viewsets.ModelViewSet):
 
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
-@api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
 def dashboard(request):
     org = organization_for(request.user)
     if not org:
@@ -502,14 +526,12 @@ def dashboard(request):
     closed = qs.filter(status=Ticket.STATUS_CLOSED).count()
     ai_qs = AIReplyLog.objects.filter(organization=org)
 
-    # Average resolution time (hours) from resolved/closed tickets
     durations = [
         max(0.0, (t.updated_at - t.created_at).total_seconds() / 3600.0)
         for t in resolved_qs.only('created_at', 'updated_at')
     ]
     avg_resolution_hours = round(sum(durations) / len(durations), 1) if durations else None
 
-    # Last 7 days trend (created vs resolved/closed)
     today = timezone.localdate()
     trend_7d = []
     for offset in range(6, -1, -1):
@@ -523,7 +545,6 @@ def dashboard(request):
             'resolved': resolved_count,
         })
 
-    # Agent workload breakdown
     memberships = Membership.objects.select_related('user').filter(organization=org)
     agent_workload = []
     for m in memberships:
@@ -574,3 +595,55 @@ def dashboard(request):
         'agent_workload': agent_workload,
         'recent_tickets': TicketSerializer(qs[:5], many=True).data,
     })
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def audit_logs(request):
+    org, _ = require_org_manager(request.user)
+    logs = AuditLog.objects.select_related('actor').filter(organization=org)[:50]
+    return Response(AuditLogSerializer(logs, many=True).data)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def password_reset_request(request):
+    email = (request.data.get('email') or '').strip().lower()
+    if not email:
+        return Response({'detail': 'Email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    user = User.objects.filter(email=email).first()
+    payload = {'detail': 'If an account exists for this email, a reset link has been prepared.'}
+
+    if user and django_settings.DEBUG:
+        payload['uid'] = urlsafe_base64_encode(force_bytes(user.pk))
+        payload['token'] = default_token_generator.make_token(user)
+
+    return Response(payload)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def password_reset_confirm(request):
+    uid = (request.data.get('uid') or '').strip()
+    reset_token = (request.data.get('token') or '').strip()
+    new_password = request.data.get('new_password') or ''
+
+    if not uid or not reset_token or len(new_password) < 8:
+        return Response(
+            {'detail': 'Valid uid, token, and a password of at least 8 characters are required.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        user_id = force_str(urlsafe_base64_decode(uid))
+        user = User.objects.get(pk=user_id)
+    except (TypeError, ValueError, OverflowError, User.DoesNotExist):
+        return Response({'detail': 'Invalid reset link.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if not default_token_generator.check_token(user, reset_token):
+        return Response({'detail': 'Reset token is invalid or expired.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    user.set_password(new_password)
+    user.save(update_fields=['password'])
+    return Response({'detail': 'Password updated successfully. You can now sign in.'})
