@@ -1,14 +1,220 @@
-"use client";
-import { useEffect, useMemo, useState } from "react";
-import { Plus, Search } from "lucide-react";
-import { AppShell } from "./app-shell";
-import { createTicket, getTickets, type Ticket } from "@/lib/api";
+'use client';
+
+import { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { Plus, Search } from 'lucide-react';
+import { Ticket, createTicket, getTickets } from '@/lib/api';
+
+const STATUS_TABS = ['all', 'open', 'pending', 'resolved', 'closed'] as const;
+
 export function TicketListPage() {
- const [tickets,setTickets]=useState<Ticket[]>([]),[query,setQuery]=useState(''),[status,setStatus]=useState(''),[adding,setAdding]=useState(false),[subject,setSubject]=useState(''),[customer,setCustomer]=useState(''),[email,setEmail]=useState(''),[error,setError]=useState('');
- const load=()=>getTickets().then(setTickets).catch(()=>setError('Unable to reach the API. Start the Django service, then refresh.')); useEffect(()=>{ void load(); },[]);
- const filtered=useMemo(()=>tickets.filter(t=>(!status||t.status===status)&&`${t.subject} ${t.requester_name}`.toLowerCase().includes(query.toLowerCase())),[tickets,query,status]);
- async function submit(e:React.FormEvent){e.preventDefault(); try {await createTicket({subject,requester_name:customer,requester_email:email,priority:'medium'});setAdding(false);setSubject('');setCustomer('');setEmail('');load()}catch(e){setError(e instanceof Error?e.message:'Could not create ticket')}}
- return <AppShell title="Tickets" subtitle="Manage every customer conversation from a shared, accountable queue." action={<button className="button button-primary" onClick={()=>setAdding(!adding)}><Plus size={15}/> New ticket</button>}>
- {adding&&<form className="create-ticket panel" onSubmit={submit}><input required placeholder="What does the customer need?" value={subject} onChange={e=>setSubject(e.target.value)}/><input required placeholder="Customer name" value={customer} onChange={e=>setCustomer(e.target.value)}/><input required type="email" placeholder="Customer email" value={email} onChange={e=>setEmail(e.target.value)}/><button className="button button-primary">Create ticket</button></form>}
- {error&&<p className="api-notice">{error}</p>}<section className="panel full-panel"><div className="list-toolbar"><div className="tab-list">{[['','All'],['open','Open'],['pending','Pending'],['resolved','Resolved']].map(([value,label])=><button key={value} className={`filter-tab ${status===value?'selected':''}`} onClick={()=>setStatus(value)}>{label}</button>)}</div><label className="table-search"><Search size={15}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search tickets..."/></label></div><div className="table-wrap"><table className="ticket-table wide-table"><thead><tr><th>Ticket</th><th>Customer</th><th>Priority</th><th>Status</th><th>Updated</th></tr></thead><tbody>{filtered.map(t=><tr key={t.id}><td><div className="ticket-subject"><span className="ticket-id">#{t.id.slice(0,8)}</span><strong>{t.subject}</strong></div></td><td>{t.requester_name}<br/><small>{t.requester_email}</small></td><td><span className={`priority priority-${t.priority}`}><i/>{t.priority}</span></td><td><span className={`status-badge status-${t.status==='resolved'?'solved':t.status}`}><i/>{t.status}</span></td><td className="updated-cell">{new Date(t.updated_at).toLocaleDateString()}</td></tr>)}{!filtered.length&&<tr><td colSpan={5} className="empty-state">No tickets here yet — create the first one.</td></tr>}</tbody></table></div></section></AppShell>
+  const [tickets, setTickets] = useState<Ticket[]>([]);
+  const [status, setStatus] = useState<string>('all');
+  const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+
+  const [subject, setSubject] = useState('');
+  const [requesterName, setRequesterName] = useState('');
+  const [requesterEmail, setRequesterEmail] = useState('');
+  const [body, setBody] = useState('');
+  const [error, setError] = useState('');
+
+  async function loadTickets(currentStatus = status, currentSearch = search) {
+    setLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (currentStatus !== 'all') params.set('status', currentStatus);
+      if (currentSearch.trim()) params.set('search', currentSearch.trim());
+      const query = params.toString() ? `?${params.toString()}` : '';
+      setTickets(await getTickets(query));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load tickets.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadTickets();
+  }, [status]);
+
+  async function handleCreate(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    try {
+      await createTicket({
+        subject,
+        requester_name: requesterName,
+        requester_email: requesterEmail,
+        body,
+      });
+      setSubject('');
+      setRequesterName('');
+      setRequesterEmail('');
+      setBody('');
+      setShowForm(false);
+      await loadTickets();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create ticket.');
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-7xl p-6 space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold text-slate-900">Tickets</h1>
+          <p className="text-sm text-slate-500">Click any ticket to open the full thread and AI reply composer.</p>
+        </div>
+        <button
+          onClick={() => setShowForm((v) => !v)}
+          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+        >
+          <Plus className="h-4 w-4" /> New ticket
+        </button>
+      </div>
+
+      {error && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+          {error}
+        </div>
+      )}
+
+      {showForm && (
+        <form onSubmit={handleCreate} className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <input
+              required
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              placeholder="Subject"
+              className="rounded-lg border border-slate-200 px-3 py-2 text-sm sm:col-span-3"
+            />
+            <input
+              required
+              value={requesterName}
+              onChange={(e) => setRequesterName(e.target.value)}
+              placeholder="Customer name"
+              className="rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            />
+            <input
+              required
+              type="email"
+              value={requesterEmail}
+              onChange={(e) => setRequesterEmail(e.target.value)}
+              placeholder="Customer email"
+              className="rounded-lg border border-slate-200 px-3 py-2 text-sm"
+            />
+          </div>
+          <textarea
+            rows={3}
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder="Initial customer message (optional)"
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowForm(false)}
+              className="rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-600"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+            >
+              Create ticket
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-1.5">
+          {STATUS_TABS.map((tab) => (
+            <button
+              key={tab}
+              onClick={() => setStatus(tab)}
+              className={`rounded-lg px-3 py-1.5 text-sm capitalize ${
+                status === tab
+                  ? 'bg-slate-900 text-white font-medium'
+                  : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              {tab}
+            </button>
+          ))}
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            loadTickets(status, search);
+          }}
+          className="relative"
+        >
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search tickets..."
+            className="rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm"
+          />
+        </form>
+      </div>
+
+      <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+        <table className="w-full text-left text-sm">
+          <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
+            <tr>
+              <th className="px-4 py-3">Subject</th>
+              <th className="px-4 py-3">Customer</th>
+              <th className="px-4 py-3">Status</th>
+              <th className="px-4 py-3">Priority</th>
+              <th className="px-4 py-3">Assignee</th>
+              <th className="px-4 py-3">Updated</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {loading ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                  Loading tickets...
+                </td>
+              </tr>
+            ) : tickets.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                  No tickets found.
+                </td>
+              </tr>
+            ) : (
+              tickets.map((ticket) => (
+                <tr key={ticket.id} className="hover:bg-slate-50">
+                  <td className="px-4 py-3 font-medium text-indigo-700">
+                    <Link href={`/tickets/${ticket.id}`} className="hover:underline">
+                      {ticket.subject}
+                    </Link>
+                  </td>
+                  <td className="px-4 py-3 text-slate-600">
+                    <div>{ticket.requester_name}</div>
+                    <div className="text-xs text-slate-400">{ticket.requester_email}</div>
+                  </td>
+                  <td className="px-4 py-3 capitalize">{ticket.status}</td>
+                  <td className="px-4 py-3 capitalize">{ticket.priority}</td>
+                  <td className="px-4 py-3 text-slate-600">{ticket.assignee_name || 'Unassigned'}</td>
+                  <td className="px-4 py-3 text-xs text-slate-400">
+                    {new Date(ticket.updated_at).toLocaleDateString()}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 }

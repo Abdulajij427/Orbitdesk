@@ -1,17 +1,186 @@
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api';
 
-export type Ticket = { id: string; subject: string; requester_name: string; requester_email: string; status: 'open'|'pending'|'resolved'|'closed'; priority: 'low'|'medium'|'high'|'urgent'; assignee_name?: string; updated_at: string; messages?: Message[] };
-export type Message = { id: number; body: string; is_internal: boolean; created_at: string; author_name: string };
-export type Article = { id: number; title: string; body: string; updated_at: string };
+export type Message = {
+  id: string;
+  author: number | null;
+  author_name: string;
+  body: string;
+  is_internal: boolean;
+  created_at: string;
+};
 
-export function token() { return typeof window === 'undefined' ? null : localStorage.getItem('orbitdesk_token'); }
-export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, { ...options, headers: { 'Content-Type': 'application/json', ...(token() ? { Authorization: `Bearer ${token()}` } : {}), ...options.headers } });
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || 'Something went wrong');
-  return response.json();
+export type Ticket = {
+  id: string;
+  subject: string;
+  requester_name: string;
+  requester_email: string;
+  status: 'open' | 'pending' | 'resolved' | 'closed';
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  assignee: number | null;
+  assignee_name: string | null;
+  tags: string[];
+  created_at: string;
+  updated_at: string;
+  messages: Message[];
+};
+
+export type Agent = {
+  id: number;
+  name: string;
+  email: string;
+  role: 'owner' | 'agent';
+};
+
+export type Citation = {
+  id: number;
+  article_id: string;
+  title: string;
+  source_type: string;
+  chunk_index: number;
+  excerpt: string;
+  score: number;
+};
+
+export type AIReplyResponse = {
+  id: string;
+  ticket: string;
+  draft: string;
+  citations: Citation[];
+  confidence: number;
+  model: string;
+  source_mode: 'openai' | 'fallback';
+  rating: 'up' | 'down' | null;
+  feedback_note: string;
+  created_at: string;
+};
+
+export type Article = {
+  id: string;
+  title: string;
+  body: string;
+  file_url: string | null;
+  source_type: 'text' | 'pdf' | 'docx' | 'txt';
+  status: 'processing' | 'indexed' | 'failed';
+  chunk_count: number;
+  error_message: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export function token(): string | null {
+  if (typeof window === 'undefined') return null;
+  return window.localStorage.getItem('orbitdesk_token');
 }
+
+export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const authToken = token();
+  const isFormData = options.body instanceof FormData;
+  const headers: Record<string, string> = {
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+    ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+    ...((options.headers as Record<string, string>) || {}),
+  };
+
+  const res = await fetch(`${API_URL}${path}`, {
+    ...options,
+    headers,
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    let message = text || `Request failed (${res.status})`;
+    try {
+      const parsed = JSON.parse(text);
+      message = parsed.detail || JSON.stringify(parsed);
+    } catch {
+      // keep raw text
+    }
+    throw new Error(message);
+  }
+
+  if (res.status === 204) return undefined as T;
+  return res.json() as Promise<T>;
+}
+
+export const getDashboard = () =>
+  api<{
+    total_tickets: number;
+    open_tickets: number;
+    pending_tickets: number;
+    resolved_tickets: number;
+    closed_tickets: number;
+    ai_assisted_replies: number;
+    recent_tickets: Ticket[];
+  }>('/dashboard/');
+
+export const getAgents = () => api<Agent[]>('/agents/');
+
 export const getTickets = (query = '') => api<Ticket[]>(`/tickets/${query}`);
-export const createTicket = (data: Partial<Ticket>) => api<Ticket>('/tickets/', { method: 'POST', body: JSON.stringify(data) });
-export const getDashboard = () => api<{total_tickets:number;open_tickets:number;pending_tickets:number;resolved_tickets:number;recent_tickets:Ticket[]}>('/dashboard/');
+
+export const getTicket = (id: string) => api<Ticket>(`/tickets/${id}/`);
+
+export const createTicket = (data: {
+  subject: string;
+  requester_name: string;
+  requester_email: string;
+  priority?: Ticket['priority'];
+  body?: string;
+}) =>
+  api<Ticket>('/tickets/', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const updateTicket = (
+  id: string,
+  data: Partial<Pick<Ticket, 'status' | 'priority' | 'assignee' | 'tags'>>
+) =>
+  api<Ticket>(`/tickets/${id}/`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+
+export const postTicketMessage = (
+  id: string,
+  data: { body: string; is_internal: boolean }
+) =>
+  api<Message>(`/tickets/${id}/messages/`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const generateAiReply = (id: string) =>
+  api<AIReplyResponse>(`/tickets/${id}/ai_reply/`, { method: 'POST' });
+
+export const submitAiFeedback = (
+  id: string,
+  data: { log_id: string; rating: 'up' | 'down'; feedback_note?: string }
+) =>
+  api<AIReplyResponse>(`/tickets/${id}/ai_feedback/`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
 export const getArticles = () => api<Article[]>('/articles/');
-export const createArticle = (data: Pick<Article,'title'|'body'>) => api<Article>('/articles/', {method:'POST', body:JSON.stringify(data)});
+
+export const createArticle = (data: { title: string; body: string }) =>
+  api<Article>('/articles/', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const uploadKnowledgeFile = (file: File, title?: string) => {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (title?.trim()) formData.append('title', title.trim());
+  return api<Article>('/articles/upload/', {
+    method: 'POST',
+    body: formData,
+  });
+};
+
+export const reindexArticle = (id: string) =>
+  api<Article>(`/articles/${id}/reindex/`, { method: 'POST' });
+
+export const deleteArticle = (id: string) =>
+  api<void>(`/articles/${id}/`, { method: 'DELETE' });

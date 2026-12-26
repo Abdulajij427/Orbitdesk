@@ -2,45 +2,181 @@ import uuid
 from django.conf import settings
 from django.db import models
 
+
 class Organization(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=160)
-    slug = models.SlugField(unique=True)
+    slug = models.SlugField(max_length=180, unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    def __str__(self):
+        return self.name
+
+
 class Membership(models.Model):
+    ROLE_OWNER = 'owner'
+    ROLE_AGENT = 'agent'
+    ROLE_CHOICES = [
+        (ROLE_OWNER, 'Owner'),
+        (ROLE_AGENT, 'Agent'),
+    ]
+
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='memberships')
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='memberships')
-    role = models.CharField(max_length=16, choices=[('owner', 'Owner'), ('agent', 'Agent')], default='agent')
-    class Meta: unique_together = ('organization', 'user')
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default=ROLE_AGENT)
+
+    class Meta:
+        unique_together = ('organization', 'user')
+
+    def __str__(self):
+        return f'{self.user} @ {self.organization} ({self.role})'
+
 
 class Ticket(models.Model):
-    STATUS = [('open','Open'),('pending','Pending'),('resolved','Resolved'),('closed','Closed')]
-    PRIORITY = [('low','Low'),('medium','Medium'),('high','High'),('urgent','Urgent')]
+    STATUS_OPEN = 'open'
+    STATUS_PENDING = 'pending'
+    STATUS_RESOLVED = 'resolved'
+    STATUS_CLOSED = 'closed'
+    STATUS_CHOICES = [
+        (STATUS_OPEN, 'Open'),
+        (STATUS_PENDING, 'Pending'),
+        (STATUS_RESOLVED, 'Resolved'),
+        (STATUS_CLOSED, 'Closed'),
+    ]
+
+    PRIORITY_LOW = 'low'
+    PRIORITY_MEDIUM = 'medium'
+    PRIORITY_HIGH = 'high'
+    PRIORITY_URGENT = 'urgent'
+    PRIORITY_CHOICES = [
+        (PRIORITY_LOW, 'Low'),
+        (PRIORITY_MEDIUM, 'Medium'),
+        (PRIORITY_HIGH, 'High'),
+        (PRIORITY_URGENT, 'Urgent'),
+    ]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='tickets')
     subject = models.CharField(max_length=240)
     requester_name = models.CharField(max_length=160)
     requester_email = models.EmailField()
-    status = models.CharField(max_length=16, choices=STATUS, default='open')
-    priority = models.CharField(max_length=16, choices=PRIORITY, default='medium')
-    assignee = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='assigned_tickets')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_OPEN)
+    priority = models.CharField(max_length=20, choices=PRIORITY_CHOICES, default=PRIORITY_MEDIUM)
+    assignee = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assigned_tickets',
+    )
     tags = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-    class Meta: ordering = ['-updated_at']
+
+    class Meta:
+        ordering = ['-updated_at']
+
+    def __str__(self):
+        return self.subject
+
 
 class Message(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name='messages')
-    author = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    author = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='ticket_messages',
+    )
     body = models.TextField()
     is_internal = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
-    class Meta: ordering = ['created_at']
+
+    class Meta:
+        ordering = ['created_at']
+
 
 class KnowledgeArticle(models.Model):
+    SOURCE_TEXT = 'text'
+    SOURCE_PDF = 'pdf'
+    SOURCE_DOCX = 'docx'
+    SOURCE_TXT = 'txt'
+    SOURCE_CHOICES = [
+        (SOURCE_TEXT, 'Text'),
+        (SOURCE_PDF, 'PDF'),
+        (SOURCE_DOCX, 'DOCX'),
+        (SOURCE_TXT, 'TXT'),
+    ]
+
+    STATUS_PROCESSING = 'processing'
+    STATUS_INDEXED = 'indexed'
+    STATUS_FAILED = 'failed'
+    STATUS_CHOICES = [
+        (STATUS_PROCESSING, 'Processing'),
+        (STATUS_INDEXED, 'Indexed'),
+        (STATUS_FAILED, 'Failed'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='articles')
     title = models.CharField(max_length=240)
-    body = models.TextField()
+    body = models.TextField(blank=True, default='')
+    file = models.FileField(upload_to='knowledge/', null=True, blank=True)
+    source_type = models.CharField(max_length=16, choices=SOURCE_CHOICES, default=SOURCE_TEXT)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_INDEXED)
+    chunk_count = models.PositiveIntegerField(default=0)
+    error_message = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at']
+
+    def __str__(self):
+        return self.title
+
+
+class KnowledgeChunk(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='knowledge_chunks')
+    article = models.ForeignKey(KnowledgeArticle, on_delete=models.CASCADE, related_name='chunks')
+    chunk_index = models.PositiveIntegerField(default=0)
+    content = models.TextField()
+    embedding = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['article_id', 'chunk_index']
+
+
+class AIReplyLog(models.Model):
+    RATING_UP = 'up'
+    RATING_DOWN = 'down'
+    RATING_CHOICES = [
+        (RATING_UP, 'Helpful'),
+        (RATING_DOWN, 'Needs work'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='ai_reply_logs')
+    ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name='ai_reply_logs')
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='ai_reply_logs',
+    )
+    draft = models.TextField()
+    citations = models.JSONField(default=list, blank=True)
+    confidence = models.FloatField(default=0.0)
+    model = models.CharField(max_length=80, blank=True, default='')
+    source_mode = models.CharField(max_length=20, default='fallback')
+    rating = models.CharField(max_length=10, choices=RATING_CHOICES, null=True, blank=True)
+    feedback_note = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
