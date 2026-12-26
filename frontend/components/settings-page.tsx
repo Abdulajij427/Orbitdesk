@@ -210,11 +210,12 @@ export function SettingsPage() {
 
   async function copyToken(inv: TeamInvitation) {
     try {
-      await navigator.clipboard.writeText(inv.token);
+      const inviteUrl = `${window.location.origin}/invite?token=${inv.token}`;
+      await navigator.clipboard.writeText(inviteUrl);
       setCopiedId(inv.id);
       setTimeout(() => setCopiedId(null), 1800);
     } catch {
-      setTeamNotice({ type: "err", text: "Could not copy invite token." });
+      setTeamNotice({ type: "err", text: "Could not copy invite link." });
     }
   }
 
@@ -456,7 +457,7 @@ export function SettingsPage() {
                           title="Copy invite token"
                         >
                           {copiedId === inv.id ? <Check size={13} /> : <Copy size={13} />}
-                          {copiedId === inv.id ? "Copied" : "Copy token"}
+                          {copiedId === inv.id ? "Copied" : "Copy link"}
                         </button>
                         {canManage && (
                           <button
