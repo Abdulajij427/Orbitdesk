@@ -1,4 +1,6 @@
 import os
+from datetime import timedelta
+from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.db.models import Case, IntegerField, Q, Value, When
 from rest_framework import permissions, status, viewsets
@@ -466,6 +468,8 @@ class ArticleViewSet(viewsets.ModelViewSet):
 
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
 def dashboard(request):
     org = organization_for(request.user)
     if not org:
@@ -481,18 +485,61 @@ def dashboard(request):
             'ai_helpful_count': 0,
             'ai_downvote_count': 0,
             'resolution_rate': 0,
+            'avg_resolution_hours': None,
             'team_count': 0,
             'pending_invites_count': 0,
             'article_count': 0,
             'priority_breakdown': {'low': 0, 'medium': 0, 'high': 0, 'urgent': 0},
+            'trend_7d': [],
+            'agent_workload': [],
             'recent_tickets': [],
         })
 
     qs = Ticket.objects.filter(organization=org)
     total = qs.count()
+    resolved_qs = qs.filter(status__in=[Ticket.STATUS_RESOLVED, Ticket.STATUS_CLOSED])
     resolved = qs.filter(status=Ticket.STATUS_RESOLVED).count()
     closed = qs.filter(status=Ticket.STATUS_CLOSED).count()
     ai_qs = AIReplyLog.objects.filter(organization=org)
+
+    # Average resolution time (hours) from resolved/closed tickets
+    durations = [
+        max(0.0, (t.updated_at - t.created_at).total_seconds() / 3600.0)
+        for t in resolved_qs.only('created_at', 'updated_at')
+    ]
+    avg_resolution_hours = round(sum(durations) / len(durations), 1) if durations else None
+
+    # Last 7 days trend (created vs resolved/closed)
+    today = timezone.localdate()
+    trend_7d = []
+    for offset in range(6, -1, -1):
+        day = today - timedelta(days=offset)
+        created_count = qs.filter(created_at__date=day).count()
+        resolved_count = resolved_qs.filter(updated_at__date=day).count()
+        trend_7d.append({
+            'date': day.isoformat(),
+            'label': day.strftime('%a'),
+            'created': created_count,
+            'resolved': resolved_count,
+        })
+
+    # Agent workload breakdown
+    memberships = Membership.objects.select_related('user').filter(organization=org)
+    agent_workload = []
+    for m in memberships:
+        user = m.user
+        full = f'{user.first_name} {user.last_name}'.strip() or user.username or user.email
+        assigned = qs.filter(assignee=user)
+        agent_workload.append({
+            'id': user.id,
+            'name': full,
+            'role': m.role,
+            'open': assigned.filter(status=Ticket.STATUS_OPEN).count(),
+            'pending': assigned.filter(status=Ticket.STATUS_PENDING).count(),
+            'resolved': assigned.filter(status__in=[Ticket.STATUS_RESOLVED, Ticket.STATUS_CLOSED]).count(),
+            'total': assigned.count(),
+        })
+    agent_workload.sort(key=lambda row: (-row['open'], -row['total'], row['name'].lower()))
 
     return Response({
         'total_tickets': total,
@@ -509,7 +556,8 @@ def dashboard(request):
         'ai_helpful_count': ai_qs.filter(rating=AIReplyLog.RATING_UP).count(),
         'ai_downvote_count': ai_qs.filter(rating=AIReplyLog.RATING_DOWN).count(),
         'resolution_rate': round(((resolved + closed) / total) * 100) if total else 0,
-        'team_count': Membership.objects.filter(organization=org).count(),
+        'avg_resolution_hours': avg_resolution_hours,
+        'team_count': memberships.count(),
         'pending_invites_count': TeamInvitation.objects.filter(
             organization=org, status=TeamInvitation.STATUS_PENDING
         ).count(),
@@ -522,5 +570,7 @@ def dashboard(request):
             'high': qs.filter(priority=Ticket.PRIORITY_HIGH).count(),
             'urgent': qs.filter(priority=Ticket.PRIORITY_URGENT).count(),
         },
+        'trend_7d': trend_7d,
+        'agent_workload': agent_workload,
         'recent_tickets': TicketSerializer(qs[:5], many=True).data,
     })
