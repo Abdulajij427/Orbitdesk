@@ -1,5 +1,16 @@
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api';
 
+export type Role = 'owner' | 'admin' | 'agent';
+
+export type Organization = {
+  id: string;
+  name: string;
+  slug: string;
+  timezone: string;
+  ai_reply_limit: number;
+  created_at?: string;
+};
+
 export type UserProfile = {
   user: {
     id: number;
@@ -8,11 +19,8 @@ export type UserProfile = {
     first_name: string;
     last_name: string;
   };
-  organization: {
-    id: string;
-    name: string;
-    slug: string;
-  } | null;
+  role: Role;
+  organization: Organization | null;
 };
 
 export type Message = {
@@ -43,7 +51,43 @@ export type Agent = {
   id: number;
   name: string;
   email: string;
-  role: 'owner' | 'agent';
+  role: Role;
+  membership_id?: number | null;
+};
+
+export type TeamInvitation = {
+  id: string;
+  name: string;
+  email: string;
+  role: 'admin' | 'agent';
+  token: string;
+  status: 'pending' | 'accepted' | 'revoked';
+  invited_by_name: string | null;
+  created_at: string;
+};
+
+export type DashboardData = {
+  total_tickets: number;
+  open_tickets: number;
+  pending_tickets: number;
+  resolved_tickets: number;
+  closed_tickets: number;
+  unassigned_tickets: number;
+  ai_assisted_replies: number;
+  ai_reply_limit: number;
+  ai_helpful_count: number;
+  ai_downvote_count: number;
+  resolution_rate: number;
+  team_count: number;
+  pending_invites_count: number;
+  article_count: number;
+  priority_breakdown: {
+    low: number;
+    medium: number;
+    high: number;
+    urgent: number;
+  };
+  recent_tickets: Ticket[];
 };
 
 export type Citation = {
@@ -120,7 +164,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     let message = text || `Request failed (${res.status})`;
     try {
       const parsed = JSON.parse(text);
-      message = parsed.detail || JSON.stringify(parsed);
+      message = parsed.detail || Object.values(parsed).flat().join(' ') || JSON.stringify(parsed);
     } catch {
       // keep raw text
     }
@@ -133,18 +177,48 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 
 export const getMe = () => api<UserProfile>('/me/');
 
-export const getDashboard = () =>
-  api<{
-    total_tickets: number;
-    open_tickets: number;
-    pending_tickets: number;
-    resolved_tickets: number;
-    closed_tickets: number;
-    ai_assisted_replies: number;
-    recent_tickets: Ticket[];
-  }>('/dashboard/');
+export const updateOrganization = (
+  data: Partial<Pick<Organization, 'name' | 'slug' | 'timezone' | 'ai_reply_limit'>>
+) =>
+  api<Organization>('/organization/', {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+
+export const getDashboard = () => api<DashboardData>('/dashboard/');
 
 export const getAgents = () => api<Agent[]>('/agents/');
+
+export const getTeam = () =>
+  api<{ members: Agent[]; invitations: TeamInvitation[] }>('/team/');
+
+export const inviteTeamMember = (data: {
+  name?: string;
+  email: string;
+  role: 'admin' | 'agent';
+  password?: string;
+}) =>
+  api<{
+    mode: 'added_existing' | 'created_account' | 'invited';
+    member?: Agent;
+    invitation?: TeamInvitation;
+  }>('/team/invite/', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const updateMemberRole = (userId: number, role: Role) =>
+  api<Agent>(`/team/members/${userId}/`, {
+    method: 'PATCH',
+    body: JSON.stringify({ role }),
+  });
+
+export const removeTeamMember = (userId: number) =>
+  api<void>(`/team/members/${userId}/`, { method: 'DELETE' });
+
+export const revokeInvitation = (inviteId: string) =>
+  api<void>(`/team/invitations/${inviteId}/`, { method: 'DELETE' });
+
 export const getTickets = (query = '') => api<Ticket[]>(`/tickets/${query}`);
 export const getTicket = (id: string) => api<Ticket>(`/tickets/${id}/`);
 
