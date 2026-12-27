@@ -22,6 +22,10 @@ class Organization(models.Model):
     plan_tier = models.CharField(max_length=20, choices=PLAN_CHOICES, default=PLAN_PRO)
     auto_resolve_enabled = models.BooleanField(default=True)
     auto_resolve_threshold = models.FloatField(default=0.85)
+    # v4.0 AI Action Engine Guardrails
+    ai_actions_enabled = models.BooleanField(default=True)
+    ai_action_require_approval = models.BooleanField(default=True)
+    ai_action_max_auto_amount = models.FloatField(default=50.0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -339,3 +343,71 @@ class TriggerRule(models.Model):
 
     def __str__(self):
         return f'{self.name} ({self.organization})'
+
+
+class ProposedAction(models.Model):
+    TYPE_REFUND = 'refund'
+    TYPE_CREDIT = 'credit'
+    TYPE_ACCOUNT_UPDATE = 'account_update'
+    TYPE_ESCALATE = 'priority_escalation'
+    TYPE_RESOLVE = 'ticket_resolve'
+    TYPE_CANCEL = 'subscription_cancel'
+    TYPE_CHOICES = [
+        (TYPE_REFUND, 'Issue Refund'),
+        (TYPE_CREDIT, 'Apply Account Credit'),
+        (TYPE_ACCOUNT_UPDATE, 'Update Account Details'),
+        (TYPE_ESCALATE, 'Escalate Priority'),
+        (TYPE_RESOLVE, 'Resolve Ticket'),
+        (TYPE_CANCEL, 'Cancel Subscription'),
+    ]
+
+    STATUS_PENDING = 'pending'
+    STATUS_APPROVED = 'approved'
+    STATUS_REJECTED = 'rejected'
+    STATUS_AUTO_EXECUTED = 'auto_executed'
+    STATUS_CHOICES = [
+        (STATUS_PENDING, 'Pending Approval'),
+        (STATUS_APPROVED, 'Approved & Executed'),
+        (STATUS_REJECTED, 'Rejected'),
+        (STATUS_AUTO_EXECUTED, 'Auto-Executed'),
+    ]
+
+    RISK_LOW = 'low'
+    RISK_MEDIUM = 'medium'
+    RISK_HIGH = 'high'
+    RISK_CHOICES = [
+        (RISK_LOW, 'Low Risk'),
+        (RISK_MEDIUM, 'Medium Risk'),
+        (RISK_HIGH, 'High Risk'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='proposed_actions')
+    ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name='proposed_actions')
+    action_type = models.CharField(max_length=32, choices=TYPE_CHOICES)
+    title = models.CharField(max_length=200)
+    rationale = models.TextField(blank=True, default='')
+    payload = models.JSONField(default=dict, blank=True)
+    amount = models.FloatField(null=True, blank=True)
+    confidence = models.FloatField(default=0.75)
+    risk_level = models.CharField(max_length=12, choices=RISK_CHOICES, default=RISK_MEDIUM)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
+    guardrail_reason = models.TextField(blank=True, default='')
+    execution_result = models.JSONField(default=dict, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_actions',
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.title} [{self.status}]'

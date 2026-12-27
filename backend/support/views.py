@@ -20,6 +20,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from .actions_engine import detect_and_propose_actions, execute_proposed_action, propose_action
 from .models import (
     AIReplyLog,
     AuditLog,
@@ -28,6 +29,7 @@ from .models import (
     Membership,
     Message,
     Organization,
+    ProposedAction,
     TeamInvitation,
     Ticket,
     TriggerRule,
@@ -41,6 +43,7 @@ from .serializers import (
     MacroSerializer,
     MessageSerializer,
     OrganizationSerializer,
+    ProposedActionSerializer,
     SignupSerializer,
     TeamInvitationSerializer,
     TeamInviteCreateSerializer,
@@ -530,6 +533,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         if initial_body:
             Message.objects.create(ticket=ticket, author=None, body=initial_body, is_internal=False)
         run_triggers_for_ticket(ticket, initial_body=initial_body)
+        if org.ai_actions_enabled:
+            detect_and_propose_actions(ticket)
 
     def perform_update(self, serializer):
         org = organization_for(self.request.user)
@@ -563,6 +568,12 @@ class TicketViewSet(viewsets.ModelViewSet):
             'ticket': TicketSerializer(ticket).data,
             'message': MessageSerializer(msg).data,
         })
+
+    @action(detail=True, methods=['post'])
+    def propose_actions(self, request, pk=None):
+        ticket = self.get_object()
+        created = detect_and_propose_actions(ticket)
+        return Response(ProposedActionSerializer(created, many=True).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
     def ai_reply(self, request, pk=None):
@@ -674,6 +685,104 @@ class TicketViewSet(viewsets.ModelViewSet):
                 t.updated_at.isoformat(),
             ])
         return response
+
+
+# ==================== AI Action Engine & Approvals (OrbitDesk v4.0) ====================
+
+class ProposedActionViewSet(viewsets.ModelViewSet):
+    serializer_class = ProposedActionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        org = organization_for(self.request.user)
+        if not org:
+            return ProposedAction.objects.none()
+        qs = ProposedAction.objects.filter(organization=org).select_related('ticket', 'reviewed_by')
+        status_filter = self.request.query_params.get('status', '').strip()
+        if status_filter and status_filter != 'all':
+            qs = qs.filter(status=status_filter)
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        org = organization_for(request.user)
+        if not org:
+            return Response({'detail': 'No organization found.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        ticket_id = request.data.get('ticket')
+        ticket = Ticket.objects.filter(id=ticket_id, organization=org).first()
+        if not ticket:
+            return Response({'detail': 'Ticket not found in your workspace.'}, status=status.HTTP_404_NOT_FOUND)
+
+        action_type = request.data.get('action_type') or ProposedAction.TYPE_REFUND
+        valid_types = [c[0] for c in ProposedAction.TYPE_CHOICES]
+        if action_type not in valid_types:
+            return Response({'detail': 'Invalid action_type.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        title = (request.data.get('title') or '').strip()
+        if not title:
+            return Response({'detail': 'Title is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        raw_amount = request.data.get('amount')
+        amount = None
+        if raw_amount not in (None, ''):
+            try:
+                amount = float(raw_amount)
+            except (TypeError, ValueError):
+                return Response({'detail': 'Amount must be a valid number.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        raw_conf = request.data.get('confidence', 0.82)
+        try:
+            confidence = max(0.0, min(1.0, float(raw_conf)))
+        except (TypeError, ValueError):
+            confidence = 0.82
+
+        pa = propose_action(
+            ticket=ticket,
+            action_type=action_type,
+            title=title,
+            rationale=(request.data.get('rationale') or '').strip(),
+            payload=request.data.get('payload') if isinstance(request.data.get('payload'), dict) else {},
+            amount=amount,
+            confidence=confidence,
+        )
+        return Response(ProposedActionSerializer(pa).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    def approve(self, request, pk=None):
+        pa = self.get_object()
+        if pa.status != ProposedAction.STATUS_PENDING:
+            return Response(
+                {'detail': f'Action is already {pa.status}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        note = (request.data.get('review_note') or '').strip()
+        pa.status = ProposedAction.STATUS_APPROVED
+        pa.reviewed_by = request.user
+        pa.reviewed_at = timezone.now()
+        pa.review_note = note
+        pa.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'review_note', 'updated_at'])
+        execute_proposed_action(pa, actor=request.user)
+        return Response(ProposedActionSerializer(pa).data)
+
+    @action(detail=True, methods=['post'])
+    def reject(self, request, pk=None):
+        pa = self.get_object()
+        if pa.status != ProposedAction.STATUS_PENDING:
+            return Response(
+                {'detail': f'Action is already {pa.status}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        note = (request.data.get('review_note') or '').strip()
+        pa.status = ProposedAction.STATUS_REJECTED
+        pa.reviewed_by = request.user
+        pa.reviewed_at = timezone.now()
+        pa.review_note = note
+        pa.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'review_note', 'updated_at'])
+        log_audit(pa.organization, request.user, 'action.rejected', pa.title, {
+            'ticket_id': str(pa.ticket_id),
+            'note': note,
+        })
+        return Response(ProposedActionSerializer(pa).data)
 
 
 # ==================== Knowledge Base ====================
@@ -819,6 +928,10 @@ def dashboard(request):
             'csat_score': None,
             'csat_good_count': 0,
             'csat_bad_count': 0,
+            'pending_actions_count': 0,
+            'approved_actions_count': 0,
+            'rejected_actions_count': 0,
+            'auto_executed_actions_count': 0,
             'resolution_rate': 0,
             'avg_resolution_hours': None,
             'team_count': 0,
@@ -837,6 +950,7 @@ def dashboard(request):
     resolved = qs.filter(status=Ticket.STATUS_RESOLVED).count()
     closed = qs.filter(status=Ticket.STATUS_CLOSED).count()
     ai_qs = AIReplyLog.objects.filter(organization=org)
+    action_qs = ProposedAction.objects.filter(organization=org)
 
     csat_good = qs.filter(csat_rating=Ticket.CSAT_GOOD).count()
     csat_bad = qs.filter(csat_rating=Ticket.CSAT_BAD).count()
@@ -895,6 +1009,10 @@ def dashboard(request):
         'csat_score': csat_score,
         'csat_good_count': csat_good,
         'csat_bad_count': csat_bad,
+        'pending_actions_count': action_qs.filter(status=ProposedAction.STATUS_PENDING).count(),
+        'approved_actions_count': action_qs.filter(status=ProposedAction.STATUS_APPROVED).count(),
+        'rejected_actions_count': action_qs.filter(status=ProposedAction.STATUS_REJECTED).count(),
+        'auto_executed_actions_count': action_qs.filter(status=ProposedAction.STATUS_AUTO_EXECUTED).count(),
         'resolution_rate': round(((resolved + closed) / total) * 100) if total else 0,
         'avg_resolution_hours': avg_resolution_hours,
         'team_count': memberships.count(),
@@ -977,6 +1095,8 @@ def public_portal_submit(request, slug):
     )
     Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
     run_triggers_for_ticket(ticket, initial_body=body)
+    if org.ai_actions_enabled:
+        detect_and_propose_actions(ticket)
     ai_log = maybe_auto_resolve_ticket(ticket)
     log_audit(org, None, f'ticket.{channel}_created', ticket.subject, {'requester': requester_email})
     send_ticket_notification(
@@ -1030,6 +1150,8 @@ def inbound_email_webhook(request, slug):
     )
     Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
     run_triggers_for_ticket(ticket, initial_body=body)
+    if org.ai_actions_enabled:
+        detect_and_propose_actions(ticket)
     ai_log = maybe_auto_resolve_ticket(ticket)
     log_audit(org, None, 'ticket.email_ingested', ticket.subject, {'from': from_email})
 
@@ -1077,6 +1199,8 @@ def whatsapp_webhook(request, slug):
     )
     Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
     run_triggers_for_ticket(ticket, initial_body=body)
+    if org.ai_actions_enabled:
+        detect_and_propose_actions(ticket)
     ai_log = maybe_auto_resolve_ticket(ticket)
     log_audit(org, None, 'ticket.whatsapp_ingested', ticket.subject, {'from': sender_phone})
 
@@ -1105,4 +1229,3 @@ def submit_csat(request, ticket_id):
     ticket.save(update_fields=['csat_rating', 'csat_comment', 'updated_at'])
     log_audit(ticket.organization, None, 'ticket.csat_submitted', ticket.subject, {'rating': rating})
     return Response({'detail': 'Thank you for your feedback!', 'rating': rating})
-

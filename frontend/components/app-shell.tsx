@@ -13,6 +13,7 @@ import {
   Moon,
   Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Sun,
   Users,
@@ -39,6 +40,7 @@ export function AppShell({
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [openCount, setOpenCount] = useState<number>(0);
+  const [pendingActionsCount, setPendingActionsCount] = useState<number>(0);
   const [aiCount, setAiCount] = useState<number>(0);
   const [creditLimit, setCreditLimit] = useState<number>(1000);
   const [recentTickets, setRecentTickets] = useState<Ticket[]>([]);
@@ -74,6 +76,7 @@ export function AppShell({
     getDashboard()
       .then((d) => {
         setOpenCount(d.open_tickets);
+        setPendingActionsCount(d.pending_actions_count || 0);
         setAiCount(d.ai_assisted_replies);
         if (d.ai_reply_limit) setCreditLimit(d.ai_reply_limit);
         setRecentTickets(d.recent_tickets || []);
@@ -138,10 +141,16 @@ export function AppShell({
       icon: LifeBuoy,
       count: openCount > 0 ? String(openCount) : undefined,
     },
+    {
+      label: "Approvals",
+      href: "/approvals",
+      icon: ShieldAlert,
+      count: pendingActionsCount > 0 ? String(pendingActionsCount) : undefined,
+    },
     { label: "Knowledge base", href: "/knowledge", icon: BookOpen },
+    { label: "Workflows", href: "/workflows", icon: Workflow },
     { label: "Team", href: "/settings#team", icon: Users },
     { label: "Settings", href: "/settings", icon: Settings },
-    { label: "Workflows", href: "/workflows", icon: Workflow },
   ];
 
   const usagePct = Math.min(100, Math.round((aiCount / creditLimit) * 100));
@@ -218,8 +227,8 @@ export function AppShell({
           <p>
             {aiCount} of {creditLimit} AI replies used
           </p>
-          <Link href="/knowledge" className="upgrade-link" style={{ textDecoration: "none" }}>
-            Manage knowledge <span>→</span>
+          <Link href="/approvals" className="upgrade-link" style={{ textDecoration: "none" }}>
+            Action guardrails <span>→</span>
           </Link>
         </div>
 
@@ -277,12 +286,14 @@ export function AppShell({
                 aria-label="Notifications"
               >
                 <Bell size={17} />
-                {openCount > 0 && <i />}
+                {(openCount > 0 || pendingActionsCount > 0) && <i />}
               </button>
 
               {notifOpen && (
                 <div className="od-dropdown">
-                  <div className="od-dropdown-head">Recent tickets ({openCount} open)</div>
+                  <div className="od-dropdown-head">
+                    Recent tickets ({openCount} open · {pendingActionsCount} approvals)
+                  </div>
                   {recentTickets.length === 0 ? (
                     <div className="od-dropdown-empty">No recent notifications.</div>
                   ) : (

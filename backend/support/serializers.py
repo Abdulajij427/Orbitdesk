@@ -10,6 +10,7 @@ from .models import (
     Membership,
     Message,
     Organization,
+    ProposedAction,
     TeamInvitation,
     Ticket,
     TriggerRule,
@@ -37,6 +38,9 @@ class OrganizationSerializer(serializers.ModelSerializer):
             'plan_tier',
             'auto_resolve_enabled',
             'auto_resolve_threshold',
+            'ai_actions_enabled',
+            'ai_action_require_approval',
+            'ai_action_max_auto_amount',
             'created_at',
         ]
         read_only_fields = ['id', 'created_at']
@@ -322,3 +326,58 @@ class TriggerRuleSerializer(serializers.ModelSerializer):
             return None
         full = f'{obj.action_assign_to.first_name} {obj.action_assign_to.last_name}'.strip()
         return full or obj.action_assign_to.username or obj.action_assign_to.email
+
+
+class ProposedActionSerializer(serializers.ModelSerializer):
+    ticket_subject = serializers.CharField(source='ticket.subject', read_only=True)
+    requester_name = serializers.CharField(source='ticket.requester_name', read_only=True)
+    requester_email = serializers.CharField(source='ticket.requester_email', read_only=True)
+    reviewed_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ProposedAction
+        fields = [
+            'id',
+            'ticket',
+            'ticket_subject',
+            'requester_name',
+            'requester_email',
+            'action_type',
+            'title',
+            'rationale',
+            'payload',
+            'amount',
+            'confidence',
+            'risk_level',
+            'status',
+            'guardrail_reason',
+            'execution_result',
+            'reviewed_by',
+            'reviewed_by_name',
+            'reviewed_at',
+            'review_note',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = [
+            'id',
+            'ticket_subject',
+            'requester_name',
+            'requester_email',
+            'risk_level',
+            'status',
+            'guardrail_reason',
+            'execution_result',
+            'reviewed_by',
+            'reviewed_by_name',
+            'reviewed_at',
+            'review_note',
+            'created_at',
+            'updated_at',
+        ]
+
+    def get_reviewed_by_name(self, obj):
+        if not obj.reviewed_by:
+            return None
+        full = f'{obj.reviewed_by.first_name} {obj.reviewed_by.last_name}'.strip()
+        return full or obj.reviewed_by.username or obj.reviewed_by.email

@@ -12,6 +12,9 @@ export type Organization = {
   plan_tier?: 'free' | 'pro' | 'enterprise';
   auto_resolve_enabled?: boolean;
   auto_resolve_threshold?: number;
+  ai_actions_enabled?: boolean;
+  ai_action_require_approval?: boolean;
+  ai_action_max_auto_amount?: number;
   created_at?: string;
 };
 
@@ -115,6 +118,10 @@ export type DashboardData = {
   csat_score?: number | null;
   csat_good_count?: number;
   csat_bad_count?: number;
+  pending_actions_count?: number;
+  approved_actions_count?: number;
+  rejected_actions_count?: number;
+  auto_executed_actions_count?: number;
   resolution_rate: number;
   avg_resolution_hours: number | null;
   team_count: number;
@@ -201,6 +208,36 @@ export type TriggerRule = {
   created_at: string;
 };
 
+export type ProposedAction = {
+  id: string;
+  ticket: string;
+  ticket_subject: string;
+  requester_name: string;
+  requester_email: string;
+  action_type:
+    | 'refund'
+    | 'credit'
+    | 'account_update'
+    | 'priority_escalation'
+    | 'ticket_resolve'
+    | 'subscription_cancel';
+  title: string;
+  rationale: string;
+  payload: Record<string, unknown>;
+  amount: number | null;
+  confidence: number;
+  risk_level: 'low' | 'medium' | 'high';
+  status: 'pending' | 'approved' | 'rejected' | 'auto_executed';
+  guardrail_reason: string;
+  execution_result: Record<string, unknown>;
+  reviewed_by: number | null;
+  reviewed_by_name: string | null;
+  reviewed_at: string | null;
+  review_note: string;
+  created_at: string;
+  updated_at: string;
+};
+
 export function token(): string | null {
   if (typeof window === 'undefined') return null;
   return window.localStorage.getItem('orbitdesk_token');
@@ -264,6 +301,9 @@ export const updateOrganization = (
       | 'plan_tier'
       | 'auto_resolve_enabled'
       | 'auto_resolve_threshold'
+      | 'ai_actions_enabled'
+      | 'ai_action_require_approval'
+      | 'ai_action_max_auto_amount'
     >
   >
 ) =>
@@ -420,3 +460,39 @@ export const updateTrigger = (id: string, data: Partial<TriggerRule>) =>
   api<TriggerRule>(`/triggers/${id}/`, { method: 'PATCH', body: JSON.stringify(data) });
 export const deleteTrigger = (id: string) =>
   api<void>(`/triggers/${id}/`, { method: 'DELETE' });
+
+// OrbitDesk v4.0 — AI Action Engine & Human-in-the-Loop Approvals
+export const getActions = (statusFilter = '') =>
+  api<ProposedAction[]>(
+    statusFilter && statusFilter !== 'all' ? `/actions/?status=${statusFilter}` : '/actions/'
+  );
+
+export const createProposedAction = (data: {
+  ticket: string;
+  action_type: ProposedAction['action_type'];
+  title: string;
+  rationale?: string;
+  amount?: number | null;
+  confidence?: number;
+}) =>
+  api<ProposedAction>('/actions/', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const approveAction = (id: string, review_note = '') =>
+  api<ProposedAction>(`/actions/${id}/approve/`, {
+    method: 'POST',
+    body: JSON.stringify({ review_note }),
+  });
+
+export const rejectAction = (id: string, review_note = '') =>
+  api<ProposedAction>(`/actions/${id}/reject/`, {
+    method: 'POST',
+    body: JSON.stringify({ review_note }),
+  });
+
+export const proposeTicketActions = (ticketId: string) =>
+  api<ProposedAction[]>(`/tickets/${ticketId}/propose_actions/`, {
+    method: 'POST',
+  });
