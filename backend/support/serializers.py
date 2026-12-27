@@ -6,12 +6,12 @@ from .models import (
     AIReplyLog,
     AuditLog,
     KnowledgeArticle,
+    Macro,
     Membership,
     Message,
     Organization,
     TeamInvitation,
     Ticket,
-    Macro ,
     TriggerRule,
 )
 
@@ -35,6 +35,8 @@ class OrganizationSerializer(serializers.ModelSerializer):
             'ai_reply_limit',
             'brand_color',
             'plan_tier',
+            'auto_resolve_enabled',
+            'auto_resolve_threshold',
             'created_at',
         ]
         read_only_fields = ['id', 'created_at']
@@ -183,11 +185,24 @@ class TicketSerializer(serializers.ModelSerializer):
             'assignee',
             'assignee_name',
             'tags',
+            'channel',
+            'ai_resolved',
+            'csat_rating',
+            'csat_comment',
             'created_at',
             'updated_at',
             'messages',
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at', 'messages', 'assignee_name']
+        read_only_fields = [
+            'id',
+            'ai_resolved',
+            'csat_rating',
+            'csat_comment',
+            'created_at',
+            'updated_at',
+            'messages',
+            'assignee_name',
+        ]
 
     def get_assignee_name(self, obj):
         if not obj.assignee:
@@ -306,4 +321,4 @@ class TriggerRuleSerializer(serializers.ModelSerializer):
         if not obj.action_assign_to:
             return None
         full = f'{obj.action_assign_to.first_name} {obj.action_assign_to.last_name}'.strip()
-        return full or obj.action_assign_to.username or obj.action_assign_to.email    
+        return full or obj.action_assign_to.username or obj.action_assign_to.email

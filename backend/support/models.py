@@ -20,6 +20,8 @@ class Organization(models.Model):
     ai_reply_limit = models.PositiveIntegerField(default=1000)
     brand_color = models.CharField(max_length=20, default='#7c3aed')
     plan_tier = models.CharField(max_length=20, choices=PLAN_CHOICES, default=PLAN_PRO)
+    auto_resolve_enabled = models.BooleanField(default=True)
+    auto_resolve_threshold = models.FloatField(default=0.85)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -107,6 +109,21 @@ class Ticket(models.Model):
         (PRIORITY_URGENT, 'Urgent'),
     ]
 
+    CHANNEL_CHOICES = [
+        ('api', 'API / Manual'),
+        ('portal', 'Web Portal'),
+        ('email', 'Email'),
+        ('widget', 'Live Chat Widget'),
+        ('whatsapp', 'WhatsApp'),
+    ]
+
+    CSAT_GOOD = 'good'
+    CSAT_BAD = 'bad'
+    CSAT_CHOICES = [
+        (CSAT_GOOD, 'Good'),
+        (CSAT_BAD, 'Bad'),
+    ]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='tickets')
     subject = models.CharField(max_length=240)
@@ -122,6 +139,10 @@ class Ticket(models.Model):
         related_name='assigned_tickets',
     )
     tags = models.JSONField(default=list, blank=True)
+    channel = models.CharField(max_length=20, choices=CHANNEL_CHOICES, default='api')
+    ai_resolved = models.BooleanField(default=False)
+    csat_rating = models.CharField(max_length=10, choices=CSAT_CHOICES, null=True, blank=True)
+    csat_comment = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -317,4 +338,4 @@ class TriggerRule(models.Model):
         ordering = ['-created_at']
 
     def __str__(self):
-        return f'{self.name} ({self.organization})'    
+        return f'{self.name} ({self.organization})'

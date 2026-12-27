@@ -101,7 +101,6 @@ def ordered_org_users(org):
 
 
 def pick_round_robin_assignee(org):
-    """Return the org member with the fewest active (open/pending) tickets."""
     memberships = list(Membership.objects.select_related('user').filter(organization=org))
     if not memberships:
         return None
@@ -117,7 +116,6 @@ def pick_round_robin_assignee(org):
 
 
 def send_ticket_notification(ticket, subject, message_body):
-    """Send email notification when SMTP EMAIL_HOST is configured; fail silently otherwise."""
     if not os.getenv('EMAIL_HOST', '').strip():
         return False
     try:
@@ -126,6 +124,34 @@ def send_ticket_notification(ticket, subject, message_body):
         return True
     except Exception:
         return False
+
+
+def maybe_auto_resolve_ticket(ticket):
+    org = ticket.organization
+    if not org.auto_resolve_enabled:
+        return None
+    try:
+        log = generate_cited_reply(ticket, user=None)
+    except Exception:
+        return None
+
+    if log.confidence >= (org.auto_resolve_threshold or 0.85) and (log.draft or '').strip():
+        Message.objects.create(
+            ticket=ticket,
+            author=None,
+            body=log.draft.strip(),
+            is_internal=False,
+        )
+        tags = list(ticket.tags or [])
+        if 'ai-resolved' not in tags:
+            tags.append('ai-resolved')
+        ticket.tags = tags
+        ticket.status = Ticket.STATUS_RESOLVED
+        ticket.ai_resolved = True
+        ticket.save(update_fields=['status', 'ai_resolved', 'tags', 'updated_at'])
+        log_audit(org, None, 'ai.auto_resolved', ticket.subject, {'confidence': round(log.confidence, 2)})
+        return log
+    return None
 
 
 # ==================== Auth & Account ====================
@@ -625,7 +651,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         writer = csv.writer(response)
         writer.writerow([
             'ID', 'Subject', 'Customer Name', 'Customer Email',
-            'Status', 'Priority', 'Assignee', 'Tags', 'Created At', 'Updated At',
+            'Channel', 'Status', 'Priority', 'Assignee', 'Tags',
+            'AI Resolved', 'CSAT', 'Created At', 'Updated At',
         ])
         for t in qs:
             assignee_name = ''
@@ -636,10 +663,13 @@ class TicketViewSet(viewsets.ModelViewSet):
                 t.subject,
                 t.requester_name,
                 t.requester_email,
+                t.channel,
                 t.status,
                 t.priority,
                 assignee_name or 'Unassigned',
                 ', '.join(t.tags or []),
+                'Yes' if t.ai_resolved else 'No',
+                t.csat_rating or '',
                 t.created_at.isoformat(),
                 t.updated_at.isoformat(),
             ])
@@ -782,15 +812,20 @@ def dashboard(request):
             'closed_tickets': 0,
             'unassigned_tickets': 0,
             'ai_assisted_replies': 0,
+            'ai_resolved_count': 0,
             'ai_reply_limit': 1000,
             'ai_helpful_count': 0,
             'ai_downvote_count': 0,
+            'csat_score': None,
+            'csat_good_count': 0,
+            'csat_bad_count': 0,
             'resolution_rate': 0,
             'avg_resolution_hours': None,
             'team_count': 0,
             'pending_invites_count': 0,
             'article_count': 0,
             'priority_breakdown': {'low': 0, 'medium': 0, 'high': 0, 'urgent': 0},
+            'channel_breakdown': {'portal': 0, 'email': 0, 'widget': 0, 'whatsapp': 0, 'api': 0},
             'trend_7d': [],
             'agent_workload': [],
             'recent_tickets': [],
@@ -802,6 +837,11 @@ def dashboard(request):
     resolved = qs.filter(status=Ticket.STATUS_RESOLVED).count()
     closed = qs.filter(status=Ticket.STATUS_CLOSED).count()
     ai_qs = AIReplyLog.objects.filter(organization=org)
+
+    csat_good = qs.filter(csat_rating=Ticket.CSAT_GOOD).count()
+    csat_bad = qs.filter(csat_rating=Ticket.CSAT_BAD).count()
+    csat_total = csat_good + csat_bad
+    csat_score = round((csat_good / csat_total) * 100) if csat_total else None
 
     durations = [
         max(0.0, (t.updated_at - t.created_at).total_seconds() / 3600.0)
@@ -848,9 +888,13 @@ def dashboard(request):
             assignee__isnull=True,
         ).count(),
         'ai_assisted_replies': ai_qs.count(),
+        'ai_resolved_count': qs.filter(ai_resolved=True).count(),
         'ai_reply_limit': org.ai_reply_limit,
         'ai_helpful_count': ai_qs.filter(rating=AIReplyLog.RATING_UP).count(),
         'ai_downvote_count': ai_qs.filter(rating=AIReplyLog.RATING_DOWN).count(),
+        'csat_score': csat_score,
+        'csat_good_count': csat_good,
+        'csat_bad_count': csat_bad,
         'resolution_rate': round(((resolved + closed) / total) * 100) if total else 0,
         'avg_resolution_hours': avg_resolution_hours,
         'team_count': memberships.count(),
@@ -866,13 +910,20 @@ def dashboard(request):
             'high': qs.filter(priority=Ticket.PRIORITY_HIGH).count(),
             'urgent': qs.filter(priority=Ticket.PRIORITY_URGENT).count(),
         },
+        'channel_breakdown': {
+            'portal': qs.filter(channel='portal').count(),
+            'email': qs.filter(channel='email').count(),
+            'widget': qs.filter(channel='widget').count(),
+            'whatsapp': qs.filter(channel='whatsapp').count(),
+            'api': qs.filter(channel='api').count(),
+        },
         'trend_7d': trend_7d,
         'agent_workload': agent_workload,
         'recent_tickets': TicketSerializer(qs[:5], many=True).data,
     })
 
 
-# ==================== Public Portal & Inbound Email ====================
+# ==================== Omnichannel Portal, CSAT & Webhooks (OrbitDesk v3.0) ====================
 
 @api_view(['GET'])
 @permission_classes([permissions.AllowAny])
@@ -899,6 +950,9 @@ def public_portal_submit(request, slug):
     requester_email = (request.data.get('requester_email') or '').strip().lower()
     body = (request.data.get('body') or '').strip()
     priority = request.data.get('priority') or Ticket.PRIORITY_MEDIUM
+    channel = (request.data.get('channel') or 'portal').strip().lower()
+    if channel not in ('portal', 'widget'):
+        channel = 'portal'
 
     if not subject or not requester_name or not requester_email or not body:
         return Response(
@@ -918,11 +972,13 @@ def public_portal_submit(request, slug):
         requester_email=requester_email,
         priority=priority,
         assignee=assignee,
-        tags=['portal'],
+        channel=channel,
+        tags=[channel],
     )
     Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
     run_triggers_for_ticket(ticket, initial_body=body)
-    log_audit(org, None, 'ticket.portal_created', ticket.subject, {'requester': requester_email})
+    ai_log = maybe_auto_resolve_ticket(ticket)
+    log_audit(org, None, f'ticket.{channel}_created', ticket.subject, {'requester': requester_email})
     send_ticket_notification(
         ticket,
         f'[{org.name}] Ticket received: {ticket.subject}',
@@ -934,6 +990,9 @@ def public_portal_submit(request, slug):
         'reference': str(ticket.id)[:8].upper(),
         'subject': ticket.subject,
         'status': ticket.status,
+        'ai_resolved': ticket.ai_resolved,
+        'ai_reply': ai_log.draft if ai_log else None,
+        'confidence': round(ai_log.confidence, 2) if ai_log else None,
     }, status=status.HTTP_201_CREATED)
 
 
@@ -966,10 +1025,12 @@ def inbound_email_webhook(request, slug):
         requester_email=from_email,
         priority=Ticket.PRIORITY_MEDIUM,
         assignee=assignee,
+        channel='email',
         tags=['email'],
     )
     Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
     run_triggers_for_ticket(ticket, initial_body=body)
+    ai_log = maybe_auto_resolve_ticket(ticket)
     log_audit(org, None, 'ticket.email_ingested', ticket.subject, {'from': from_email})
 
     return Response({
@@ -977,4 +1038,71 @@ def inbound_email_webhook(request, slug):
         'subject': ticket.subject,
         'assignee_id': assignee.id if assignee else None,
         'status': ticket.status,
+        'ai_resolved': ticket.ai_resolved,
+        'ai_reply': ai_log.draft if ai_log else None,
     }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def whatsapp_webhook(request, slug):
+    org = Organization.objects.filter(slug=slug).first()
+    if not org:
+        return Response({'detail': 'Workspace not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    expected_secret = os.getenv('INBOUND_WEBHOOK_SECRET', '').strip()
+    if expected_secret:
+        provided = (request.headers.get('X-Webhook-Secret') or '').strip()
+        if provided != expected_secret:
+            return Response({'detail': 'Invalid webhook secret.'}, status=status.HTTP_403_FORBIDDEN)
+
+    sender_phone = (request.data.get('from') or '').strip()
+    sender_name = (request.data.get('name') or '').strip() or sender_phone or 'WhatsApp Customer'
+    body = (request.data.get('body') or '').strip()
+
+    if not sender_phone or not body:
+        return Response({'detail': 'from and body are required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    safe_email = f"{sender_phone.replace('+', '').replace(' ', '')}@whatsapp.orbitdesk.local"
+    assignee = pick_round_robin_assignee(org)
+    ticket = Ticket.objects.create(
+        organization=org,
+        subject=f'WhatsApp: {body[:60]}',
+        requester_name=sender_name[:160],
+        requester_email=safe_email,
+        priority=Ticket.PRIORITY_MEDIUM,
+        assignee=assignee,
+        channel='whatsapp',
+        tags=['whatsapp'],
+    )
+    Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
+    run_triggers_for_ticket(ticket, initial_body=body)
+    ai_log = maybe_auto_resolve_ticket(ticket)
+    log_audit(org, None, 'ticket.whatsapp_ingested', ticket.subject, {'from': sender_phone})
+
+    return Response({
+        'id': str(ticket.id),
+        'status': ticket.status,
+        'ai_resolved': ticket.ai_resolved,
+        'ai_reply': ai_log.draft if ai_log else None,
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def submit_csat(request, ticket_id):
+    ticket = Ticket.objects.filter(id=ticket_id).first()
+    if not ticket:
+        return Response({'detail': 'Ticket not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    rating = (request.data.get('rating') or '').strip().lower()
+    comment = (request.data.get('comment') or '').strip()
+    if rating not in (Ticket.CSAT_GOOD, Ticket.CSAT_BAD):
+        return Response({'detail': 'Rating must be "good" or "bad".'}, status=status.HTTP_400_BAD_REQUEST)
+
+    ticket.csat_rating = rating
+    ticket.csat_comment = comment[:1000]
+    ticket.save(update_fields=['csat_rating', 'csat_comment', 'updated_at'])
+    log_audit(ticket.organization, None, 'ticket.csat_submitted', ticket.subject, {'rating': rating})
+    return Response({'detail': 'Thank you for your feedback!', 'rating': rating})
+

@@ -373,3 +373,36 @@ def test_orbitdesk_v2_triggers_and_macros_workflow_engine():
     assert applied.data['ticket']['status'] == 'resolved'
     assert 'refund-done' in applied.data['ticket']['tags']
     assert '3-5 business days' in applied.data['message']['body']
+
+
+@pytest.mark.django_db
+def test_orbitdesk_v3_whatsapp_webhook_and_csat_dashboard():
+    anon = APIClient()
+    owner_auth = _signup(anon, 'Owner', 'v3@orb.test', 'OrbitV3')
+    owner = _auth_client(owner_auth['access'])
+    slug = owner.get('/api/me/').data['organization']['slug']
+
+    # WhatsApp omnichannel webhook creates ticket with channel=whatsapp
+    wa = anon.post(
+        f'/api/webhooks/whatsapp/{slug}/',
+        {'from': '+919999988888', 'name': 'Rohan', 'body': 'Order #55 is delayed'},
+        format='json',
+    )
+    assert wa.status_code == 201
+    ticket_id = wa.data['id']
+    t = Ticket.objects.get(id=ticket_id)
+    assert t.channel == 'whatsapp'
+    assert 'whatsapp' in t.tags
+
+    # Public 1-click CSAT submission
+    csat = anon.post(
+        f'/api/public/csat/{ticket_id}/',
+        {'rating': 'good', 'comment': 'Super fast help!'},
+        format='json',
+    )
+    assert csat.status_code == 200
+
+    dash = owner.get('/api/dashboard/').data
+    assert dash['csat_score'] == 100
+    assert dash['csat_good_count'] == 1
+    assert dash['channel_breakdown']['whatsapp'] == 1    

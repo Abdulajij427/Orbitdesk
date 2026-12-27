@@ -3,11 +3,11 @@ from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from .views import (
-    MacroViewSet,
-    TriggerRuleViewSet,
     ArticleViewSet,
+    MacroViewSet,
     SignupView,
     TicketViewSet,
+    TriggerRuleViewSet,
     accept_invite,
     agents,
     audit_logs,
@@ -19,10 +19,12 @@ from .views import (
     password_reset_request,
     public_portal_info,
     public_portal_submit,
+    submit_csat,
     team_invitation_revoke,
     team_invite,
     team_member_detail,
     team_overview,
+    whatsapp_webhook,
 )
 
 router = DefaultRouter()
@@ -49,6 +51,8 @@ urlpatterns = [
     path('dashboard/', dashboard, name='dashboard'),
     path('public/portal/<slug:slug>/', public_portal_info, name='public_portal_info'),
     path('public/portal/<slug:slug>/tickets/', public_portal_submit, name='public_portal_submit'),
+    path('public/csat/<uuid:ticket_id>/', submit_csat, name='submit_csat'),
     path('webhooks/inbound-email/<slug:slug>/', inbound_email_webhook, name='inbound_email_webhook'),
+    path('webhooks/whatsapp/<slug:slug>/', whatsapp_webhook, name='whatsapp_webhook'),
     path('', include(router.urls)),
 ]
