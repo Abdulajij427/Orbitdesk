@@ -4,6 +4,8 @@ from django.utils import timezone
 from .connectors import dispatch_action_webhooks
 from .models import AuditLog, Message, ProposedAction, Ticket
 
+from .async_tasks import run_async
+
 HIGH_RISK_TYPES = {
     ProposedAction.TYPE_CANCEL,
     ProposedAction.TYPE_ACCOUNT_UPDATE,
@@ -147,9 +149,13 @@ def execute_proposed_action(proposed_action, actor=None):
         result['summary'] = 'Account update approved'
 
     # v5.0: Dispatch real HMAC-signed external connector webhooks
-    deliveries = dispatch_action_webhooks(proposed_action)
-    result['webhooks_triggered'] = len(deliveries)
-    result['webhooks_succeeded'] = sum(1 for d in deliveries if d.success)
+    # v5.0: Dispatch real HMAC-signed external connector webhooks off-thread in prod
+    deliveries = run_async(dispatch_action_webhooks, proposed_action)
+    if deliveries is None:
+        result['webhooks_queued'] = True
+    else:
+        result['webhooks_triggered'] = len(deliveries)
+        result['webhooks_succeeded'] = sum(1 for d in deliveries if d.success)
 
     proposed_action.execution_result = result
     proposed_action.save(update_fields=['execution_result', 'updated_at'])
@@ -164,8 +170,9 @@ def execute_proposed_action(proposed_action, actor=None):
             'action_type': action_type,
             'amount': amount,
             'risk_level': proposed_action.risk_level,
-            'webhooks_triggered': result['webhooks_triggered'],
-            'webhooks_succeeded': result['webhooks_succeeded'],
+            'webhooks_queued': result.get('webhooks_queued', False),
+            'webhooks_triggered': result.get('webhooks_triggered', 0),
+            'webhooks_succeeded': result.get('webhooks_succeeded', 0),
         },
     )
     return result
