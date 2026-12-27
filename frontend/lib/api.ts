@@ -8,7 +8,18 @@ export type Organization = {
   slug: string;
   timezone: string;
   ai_reply_limit: number;
+  brand_color?: string;
+  plan_tier?: 'free' | 'pro' | 'enterprise';
   created_at?: string;
+};
+
+export type AuditLogEntry = {
+  id: string;
+  action: string;
+  target: string;
+  metadata: Record<string, unknown>;
+  actor_name: string;
+  created_at: string;
 };
 
 export type UserProfile = {
@@ -198,12 +209,14 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 export const getMe = () => api<UserProfile>('/me/');
 
 export const updateOrganization = (
-  data: Partial<Pick<Organization, 'name' | 'slug' | 'timezone' | 'ai_reply_limit'>>
+  data: Partial<Pick<Organization, 'name' | 'slug' | 'timezone' | 'ai_reply_limit' | 'brand_color' | 'plan_tier'>>
 ) =>
   api<Organization>('/organization/', {
     method: 'PATCH',
     body: JSON.stringify(data),
   });
+
+export const getAuditLogs = () => api<AuditLogEntry[]>('/audit-logs/');
 
 export const getDashboard = () => api<DashboardData>('/dashboard/');
 
@@ -334,3 +347,4 @@ export async function downloadTicketsCsv(query = '') {
   a.remove();
   URL.revokeObjectURL(url);
 }
+

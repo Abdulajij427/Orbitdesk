@@ -1,6 +1,8 @@
 import os
 import csv
 from django.http import HttpResponse
+import json
+from django.http import HttpResponse, StreamingHttpResponse
 from datetime import timedelta
 from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
@@ -481,6 +483,23 @@ class TicketViewSet(viewsets.ModelViewSet):
         ticket = self.get_object()
         log = generate_cited_reply(ticket, user=request.user)
         return Response(AIReplyLogSerializer(log).data)
+
+    @action(detail=True, methods=['post'])
+    def ai_reply_stream(self, request, pk=None):
+        ticket = self.get_object()
+
+        def event_stream():
+            log = generate_cited_reply(ticket, user=request.user)
+            words = (log.draft or '').split(' ')
+            for i, word in enumerate(words):
+                chunk = word if i == 0 else f' {word}'
+                yield f"data: {json.dumps({'type': 'token', 'content': chunk})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'log': AIReplyLogSerializer(log).data})}\n\n"
+
+        response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
+        response['Cache-Control'] = 'no-cache'
+        response['X-Accel-Buffering'] = 'no'
+        return response
 
     @action(detail=True, methods=['post'])
     def ai_feedback(self, request, pk=None):

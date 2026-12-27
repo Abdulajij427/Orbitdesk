@@ -150,3 +150,18 @@ OPENAI_BASE_URL = os.getenv('OPENAI_BASE_URL', '')
 OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'llama-3.3-70b-versatile')
 OPENAI_EMBEDDING_MODEL = os.getenv('OPENAI_EMBEDDING_MODEL', '')
 DATA_UPLOAD_MAX_MEMORY_SIZE = 15 * 1024 * 1024
+
+SENTRY_DSN = os.getenv('SENTRY_DSN', '').strip()
+if SENTRY_DSN:
+    try:
+        import sentry_sdk  # type: ignore
+        from sentry_sdk.integrations.django import DjangoIntegration  # type: ignore
+
+        sentry_sdk.init(
+            dsn=SENTRY_DSN,
+            integrations=[DjangoIntegration()],
+            traces_sample_rate=float(os.getenv('SENTRY_TRACES_RATE', '0.1')),
+            send_default_pii=False,
+        )
+    except ImportError:
+        pass

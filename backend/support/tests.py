@@ -189,3 +189,79 @@ def test_dashboard_live_metrics_and_revoke_invite():
     # Revoke invite -> count drops to 0
     assert owner.delete(f'/api/team/invitations/{inv_id}/').status_code == 204
     assert owner.get('/api/dashboard/').data['pending_invites_count'] == 0
+
+@pytest.mark.django_db
+def test_audit_logs_password_reset_bulk_update_and_csv_export():
+    anon = APIClient()
+    owner_auth = _signup(anon, 'Owner', 'sec@orb.test', 'SecOrg')
+    owner = _auth_client(owner_auth['access'])
+    other_auth = _signup(anon, 'Other', 'other@other.test', 'OtherOrg')
+    other = _auth_client(other_auth['access'])
+
+    # Update org branding & plan tier -> creates audit log
+    res = owner.patch(
+        '/api/organization/',
+        {'brand_color': '#10b981', 'plan_tier': 'enterprise'},
+        format='json',
+    )
+    assert res.status_code == 200
+    assert res.data['brand_color'] == '#10b981'
+    assert res.data['plan_tier'] == 'enterprise'
+
+    logs = owner.get('/api/audit-logs/')
+    assert logs.status_code == 200
+    assert any(log['action'] == 'organization.updated' for log in logs.data)
+
+    # Create tickets and test bulk_update org isolation
+    t1 = owner.post(
+        '/api/tickets/',
+        {'subject': 'T1', 'requester_name': 'A', 'requester_email': 'a@x.test', 'priority': 'high'},
+        format='json',
+    ).data['id']
+    t_other = other.post(
+        '/api/tickets/',
+        {'subject': 'Other Secret', 'requester_name': 'B', 'requester_email': 'b@x.test', 'priority': 'low'},
+        format='json',
+    ).data['id']
+
+    bulk = owner.post(
+        '/api/tickets/bulk_update/',
+        {'ids': [t1, t_other], 'status': 'resolved'},
+        format='json',
+    )
+    assert bulk.status_code == 200
+    assert bulk.data['updated'] == 1  # Only Org A ticket updated!
+    assert Ticket.objects.get(id=t1).status == 'resolved'
+    assert Ticket.objects.get(id=t_other).status == 'open'
+
+    # Export CSV includes only Org A ticket
+    csv_res = owner.get('/api/tickets/export_csv/')
+    assert csv_res.status_code == 200
+    assert 'text/csv' in csv_res['Content-Type']
+    csv_text = csv_res.content.decode('utf-8')
+    assert 'T1' in csv_text
+    assert 'Other Secret' not in csv_text
+
+    # Password reset flow (DEBUG returns uid + token)
+    with pytest.MonkeyPatch.context() as mp:
+        from django.conf import settings
+        mp.setattr(settings, 'DEBUG', True)
+        req_res = anon.post('/api/auth/password-reset/request/', {'email': 'sec@orb.test'}, format='json')
+        assert req_res.status_code == 200
+        uid = req_res.data['uid']
+        token = req_res.data['token']
+
+        confirm_res = anon.post(
+            '/api/auth/password-reset/confirm/',
+            {'uid': uid, 'token': token, 'new_password': 'NewStrongPass!456'},
+            format='json',
+        )
+        assert confirm_res.status_code == 200
+
+    # New password works for login
+    login = anon.post(
+        '/api/auth/login/',
+        {'username': 'sec@orb.test', 'password': 'NewStrongPass!456'},
+        format='json',
+    )
+    assert login.status_code == 200    

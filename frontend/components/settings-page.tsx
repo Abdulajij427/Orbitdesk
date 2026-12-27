@@ -2,9 +2,19 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check, Copy, Loader2, Shield, Trash2, UserPlus, X } from "lucide-react";
+import {
+  Check,
+  Copy,
+  History,
+  Loader2,
+  Shield,
+  Trash2,
+  UserPlus,
+  X,
+} from "lucide-react";
 import { AppShell } from "./app-shell";
 import {
+  getAuditLogs,
   getMe,
   getTeam,
   inviteTeamMember,
@@ -14,6 +24,7 @@ import {
   updateMemberRole,
   updateOrganization,
   type Agent,
+  type AuditLogEntry,
   type Role,
   type TeamInvitation,
   type UserProfile,
@@ -37,9 +48,12 @@ export function SettingsPage() {
   const [slug, setSlug] = useState("");
   const [timezone, setTimezone] = useState("Asia/Kolkata");
   const [aiLimit, setAiLimit] = useState(1000);
+  const [brandColor, setBrandColor] = useState("#7c3aed");
+  const [planTier, setPlanTier] = useState<"free" | "pro" | "enterprise">("pro");
 
   const [members, setMembers] = useState<Agent[]>([]);
   const [invitations, setInvitations] = useState<TeamInvitation[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [savingOrg, setSavingOrg] = useState(false);
@@ -65,9 +79,15 @@ export function SettingsPage() {
         setSlug(me.organization.slug);
         setTimezone(me.organization.timezone || "Asia/Kolkata");
         setAiLimit(me.organization.ai_reply_limit ?? 1000);
+        setBrandColor(me.organization.brand_color || "#7c3aed");
+        setPlanTier(me.organization.plan_tier || "pro");
       }
       setMembers(team.members);
       setInvitations(team.invitations);
+
+      if (me.role === "owner" || me.role === "admin") {
+        getAuditLogs().then(setAuditLogs).catch(() => {});
+      }
     } catch (err) {
       setOrgMessage({
         type: "err",
@@ -100,13 +120,18 @@ export function SettingsPage() {
         slug: slug.trim(),
         timezone,
         ai_reply_limit: Number(aiLimit) || 1000,
+        brand_color: brandColor,
+        plan_tier: planTier,
       });
       setWorkspace(updated.name);
       setSlug(updated.slug);
       setTimezone(updated.timezone);
       setAiLimit(updated.ai_reply_limit);
+      setBrandColor(updated.brand_color || "#7c3aed");
+      setPlanTier(updated.plan_tier || "pro");
       setOrgMessage({ type: "ok", text: "Workspace settings saved." });
       window.dispatchEvent(new Event("orbitdesk:org-updated"));
+      getAuditLogs().then(setAuditLogs).catch(() => {});
     } catch (err) {
       setOrgMessage({
         type: "err",
@@ -135,7 +160,7 @@ export function SettingsPage() {
       } else if (res.mode === "added_existing") {
         setTeamNotice({ type: "ok", text: `Existing user ${inviteEmail.trim()} added to workspace.` });
       } else {
-        setTeamNotice({ type: "ok", text: `Invitation created for ${inviteEmail.trim()}. Copy the invite token below.` });
+        setTeamNotice({ type: "ok", text: `Invitation created for ${inviteEmail.trim()}. Copy the invite link below.` });
       }
 
       setInviteName("");
@@ -161,6 +186,7 @@ export function SettingsPage() {
       await updateMemberRole(member.id, newRole);
       setMembers((prev) => prev.map((m) => (m.id === member.id ? { ...m, role: newRole } : m)));
       setTeamNotice({ type: "ok", text: `Updated ${member.name}'s role to ${newRole}.` });
+      getAuditLogs().then(setAuditLogs).catch(() => {});
     } catch (err) {
       setTeamNotice({
         type: "err",
@@ -172,7 +198,11 @@ export function SettingsPage() {
   }
 
   async function handleRemoveMember(member: Agent) {
-    if (!window.confirm(`Remove ${member.name} (${member.email}) from this workspace? Their open tickets will be unassigned.`)) {
+    if (
+      !window.confirm(
+        `Remove ${member.name} (${member.email}) from this workspace? Their open tickets will be unassigned.`
+      )
+    ) {
       return;
     }
     setBusyId(member.id);
@@ -181,6 +211,7 @@ export function SettingsPage() {
       await removeTeamMember(member.id);
       setMembers((prev) => prev.filter((m) => m.id !== member.id));
       setTeamNotice({ type: "ok", text: `Removed ${member.name} from workspace.` });
+      getAuditLogs().then(setAuditLogs).catch(() => {});
     } catch (err) {
       setTeamNotice({
         type: "err",
@@ -198,6 +229,7 @@ export function SettingsPage() {
       await revokeInvitation(inv.id);
       setInvitations((prev) => prev.filter((item) => item.id !== inv.id));
       setTeamNotice({ type: "ok", text: `Revoked invitation for ${inv.email}.` });
+      getAuditLogs().then(setAuditLogs).catch(() => {});
     } catch (err) {
       setTeamNotice({
         type: "err",
@@ -222,7 +254,7 @@ export function SettingsPage() {
   return (
     <AppShell
       title="Settings"
-      subtitle="Manage your workspace preferences, roles, and team access."
+      subtitle="Manage your workspace preferences, branding, roles, and audit logs."
       action={
         canManage ? (
           <button
@@ -240,7 +272,7 @@ export function SettingsPage() {
         <div className="settings-section">
           <div>
             <h2>Workspace profile</h2>
-            <p>Basic organization details saved live to your workspace.</p>
+            <p>Organization branding, plan tier, and regional defaults.</p>
             {!loading && !canManage && (
               <p className="od-inline-hint">
                 <Shield size={13} /> Only Owners and Admins can edit workspace settings.
@@ -306,6 +338,38 @@ export function SettingsPage() {
               />
             </label>
 
+            <label>
+              Brand color
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  type="color"
+                  value={brandColor}
+                  onChange={(e) => setBrandColor(e.target.value)}
+                  disabled={loading || !canManage}
+                  style={{ width: 46, height: 36, padding: 2, cursor: "pointer" }}
+                />
+                <input
+                  value={brandColor}
+                  onChange={(e) => setBrandColor(e.target.value)}
+                  disabled={loading || !canManage}
+                  placeholder="#7c3aed"
+                />
+              </div>
+            </label>
+
+            <label>
+              Plan tier
+              <select
+                value={planTier}
+                onChange={(e) => setPlanTier(e.target.value as "free" | "pro" | "enterprise")}
+                disabled={loading || !canManage}
+              >
+                <option value="free">Free</option>
+                <option value="pro">Pro</option>
+                <option value="enterprise">Enterprise</option>
+              </select>
+            </label>
+
             {canManage && (
               <button type="submit" className="button button-primary" disabled={savingOrg || loading}>
                 {savingOrg ? <Loader2 size={15} className="od-spin" /> : null}
@@ -364,14 +428,14 @@ export function SettingsPage() {
                     <input
                       type="password"
                       minLength={8}
-                      placeholder="Leave blank for invite token"
+                      placeholder="Leave blank for invite link"
                       value={invitePassword}
                       onChange={(e) => setInvitePassword(e.target.value)}
                     />
                   </label>
                 </div>
                 <div className="od-invite-actions">
-                  <small>Leave password blank to generate a pending invite token.</small>
+                  <small>Leave password blank to generate a shareable invite link.</small>
                   <button type="submit" className="button button-primary" disabled={inviting}>
                     {inviting ? "Sending..." : "Add / Invite member"}
                   </button>
@@ -387,8 +451,7 @@ export function SettingsPage() {
               ) : (
                 members.map((member) => {
                   const isSelf = profile?.user.id === member.id;
-                  const canEditMember =
-                    canManage && (isOwner || member.role !== "owner");
+                  const canEditMember = canManage && (isOwner || member.role !== "owner");
 
                   return (
                     <div className="team-settings-row od-team-row" key={member.id}>
@@ -454,7 +517,7 @@ export function SettingsPage() {
                           type="button"
                           className="od-chip-btn"
                           onClick={() => copyToken(inv)}
-                          title="Copy invite token"
+                          title="Copy invite link"
                         >
                           {copiedId === inv.id ? <Check size={13} /> : <Copy size={13} />}
                           {copiedId === inv.id ? "Copied" : "Copy link"}
@@ -478,6 +541,34 @@ export function SettingsPage() {
             )}
           </div>
         </div>
+
+        {canManage && (
+          <div className="settings-section" id="audit">
+            <div>
+              <h2 style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <History size={16} /> Audit logs
+              </h2>
+              <p>Recent workspace configuration and team access events.</p>
+            </div>
+            <div className="team-settings-list" style={{ width: "100%" }}>
+              {auditLogs.length === 0 ? (
+                <div className="empty-state">No audit events recorded yet.</div>
+              ) : (
+                auditLogs.slice(0, 12).map((log) => (
+                  <div className="team-settings-row od-team-row" key={log.id}>
+                    <div className="od-team-meta">
+                      <strong>{log.action}</strong>
+                      <small>
+                        {log.actor_name} · {log.target || "Workspace"} ·{" "}
+                        {new Date(log.created_at).toLocaleString()}
+                      </small>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
       </section>
     </AppShell>
   );
