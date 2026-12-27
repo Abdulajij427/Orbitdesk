@@ -1,10 +1,9 @@
 import re
 from django.utils import timezone
 
+from .async_tasks import run_async
 from .connectors import dispatch_action_webhooks
 from .models import AuditLog, Message, ProposedAction, Ticket
-
-from .async_tasks import run_async
 
 HIGH_RISK_TYPES = {
     ProposedAction.TYPE_CANCEL,
@@ -34,12 +33,12 @@ def evaluate_guardrails(org, action_type, risk_level, confidence, amount=None):
     if org.ai_action_require_approval:
         return False, 'Human-in-the-loop approval mode is enabled for this workspace.'
 
-    if risk_level == ProposedAction.RISK_HIGH:
-        return False, 'High-risk action always requires explicit human approval.'
-
     max_amt = org.ai_action_max_auto_amount if org.ai_action_max_auto_amount is not None else 50.0
     if action_type in FINANCIAL_TYPES and amount is not None and amount > max_amt:
         return False, f'Amount ${amount:.2f} exceeds auto-approval cap (${max_amt:.2f}).'
+
+    if risk_level == ProposedAction.RISK_HIGH:
+        return False, 'High-risk action always requires explicit human approval.'
 
     threshold = org.auto_resolve_threshold or 0.85
     if confidence < threshold:
@@ -148,7 +147,6 @@ def execute_proposed_action(proposed_action, actor=None):
         )
         result['summary'] = 'Account update approved'
 
-    # v5.0: Dispatch real HMAC-signed external connector webhooks
     # v5.0: Dispatch real HMAC-signed external connector webhooks off-thread in prod
     deliveries = run_async(dispatch_action_webhooks, proposed_action)
     if deliveries is None:
