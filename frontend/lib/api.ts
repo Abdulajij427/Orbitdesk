@@ -348,3 +348,48 @@ export async function downloadTicketsCsv(query = '') {
   URL.revokeObjectURL(url);
 }
 
+export type Macro = {
+  id: string;
+  name: string;
+  body: string;
+  set_status: '' | Ticket['status'];
+  set_priority: '' | Ticket['priority'];
+  add_tag: string;
+  is_active: boolean;
+  created_at: string;
+};
+
+export type TriggerRule = {
+  id: string;
+  name: string;
+  is_active: boolean;
+  condition_field: 'subject' | 'body' | 'requester_email' | 'priority';
+  condition_operator: 'contains' | 'equals';
+  condition_value: string;
+  action_set_status: '' | Ticket['status'];
+  action_set_priority: '' | Ticket['priority'];
+  action_add_tag: string;
+  action_assign_to: number | null;
+  action_assign_to_name: string | null;
+  execution_count: number;
+  created_at: string;
+};
+
+export const getMacros = () => api<Macro[]>('/macros/');
+export const createMacro = (data: Partial<Macro>) =>
+  api<Macro>('/macros/', { method: 'POST', body: JSON.stringify(data) });
+export const deleteMacro = (id: string) =>
+  api<void>(`/macros/${id}/`, { method: 'DELETE' });
+export const applyMacroToTicket = (ticketId: string, macroId: string) =>
+  api<{ ticket: Ticket; message: Message }>(`/tickets/${ticketId}/apply_macro/`, {
+    method: 'POST',
+    body: JSON.stringify({ macro_id: macroId }),
+  });
+
+export const getTriggers = () => api<TriggerRule[]>('/triggers/');
+export const createTrigger = (data: Partial<TriggerRule>) =>
+  api<TriggerRule>('/triggers/', { method: 'POST', body: JSON.stringify(data) });
+export const updateTrigger = (id: string, data: Partial<TriggerRule>) =>
+  api<TriggerRule>(`/triggers/${id}/`, { method: 'PATCH', body: JSON.stringify(data) });
+export const deleteTrigger = (id: string) =>
+  api<void>(`/triggers/${id}/`, { method: 'DELETE' });

@@ -18,6 +18,7 @@ import {
   Users,
   X,
   Zap,
+  Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { getDashboard, getMe, logout, token, type Ticket, type UserProfile } from "@/lib/api";
@@ -140,6 +141,7 @@ export function AppShell({
     { label: "Knowledge base", href: "/knowledge", icon: BookOpen },
     { label: "Team", href: "/settings#team", icon: Users },
     { label: "Settings", href: "/settings", icon: Settings },
+    { label: "Workflows", href: "/workflows", icon: Workflow },
   ];
 
   const usagePct = Math.min(100, Math.round((aiCount / creditLimit) * 100));

@@ -11,6 +11,8 @@ from .models import (
     Organization,
     TeamInvitation,
     Ticket,
+    Macro ,
+    TriggerRule,
 )
 
 User = get_user_model()
@@ -260,3 +262,48 @@ class AuditLogSerializer(serializers.ModelSerializer):
             return 'System'
         full = f'{obj.actor.first_name} {obj.actor.last_name}'.strip()
         return full or obj.actor.username or obj.actor.email
+
+
+class MacroSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Macro
+        fields = [
+            'id',
+            'name',
+            'body',
+            'set_status',
+            'set_priority',
+            'add_tag',
+            'is_active',
+            'created_at',
+        ]
+        read_only_fields = ['id', 'created_at']
+
+
+class TriggerRuleSerializer(serializers.ModelSerializer):
+    action_assign_to_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TriggerRule
+        fields = [
+            'id',
+            'name',
+            'is_active',
+            'condition_field',
+            'condition_operator',
+            'condition_value',
+            'action_set_status',
+            'action_set_priority',
+            'action_add_tag',
+            'action_assign_to',
+            'action_assign_to_name',
+            'execution_count',
+            'created_at',
+        ]
+        read_only_fields = ['id', 'action_assign_to_name', 'execution_count', 'created_at']
+
+    def get_action_assign_to_name(self, obj):
+        if not obj.action_assign_to:
+            return None
+        full = f'{obj.action_assign_to.first_name} {obj.action_assign_to.last_name}'.strip()
+        return full or obj.action_assign_to.username or obj.action_assign_to.email    

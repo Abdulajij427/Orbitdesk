@@ -1,13 +1,14 @@
-import os
 import csv
-from django.http import HttpResponse
 import json
-from django.http import HttpResponse, StreamingHttpResponse
+import os
 from datetime import timedelta
+
 from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
+from django.core.mail import send_mail
 from django.db.models import Case, IntegerField, Q, Value, When
+from django.http import HttpResponse, StreamingHttpResponse
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -18,16 +19,18 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
-from django.core.mail import send_mail
+
 from .models import (
     AIReplyLog,
     AuditLog,
     KnowledgeArticle,
+    Macro,
     Membership,
     Message,
     Organization,
     TeamInvitation,
     Ticket,
+    TriggerRule,
 )
 from .rag import generate_cited_reply, index_article
 from .serializers import (
@@ -35,17 +38,22 @@ from .serializers import (
     AgentSerializer,
     ArticleSerializer,
     AuditLogSerializer,
+    MacroSerializer,
     MessageSerializer,
     OrganizationSerializer,
     SignupSerializer,
     TeamInvitationSerializer,
     TeamInviteCreateSerializer,
     TicketSerializer,
+    TriggerRuleSerializer,
     UserSerializer,
 )
+from .workflows import apply_macro_to_ticket, run_triggers_for_ticket
 
 User = get_user_model()
 
+
+# ==================== Helpers ====================
 
 def membership_for(user):
     return Membership.objects.select_related('organization').filter(user=user).first()
@@ -66,6 +74,31 @@ def log_audit(org, actor, action, target='', metadata=None):
         target=target,
         metadata=metadata or {},
     )
+
+
+def require_org_manager(user):
+    membership = membership_for(user)
+    if not membership:
+        raise ValidationError({'detail': 'No organization found for this user.'})
+    if membership.role not in (Membership.ROLE_OWNER, Membership.ROLE_ADMIN):
+        raise PermissionDenied('Only workspace owners or admins can perform this action.')
+    return membership.organization, membership
+
+
+def ordered_org_users(org):
+    role_rank = Case(
+        When(memberships__role=Membership.ROLE_OWNER, then=Value(0)),
+        When(memberships__role=Membership.ROLE_ADMIN, then=Value(1)),
+        default=Value(2),
+        output_field=IntegerField(),
+    )
+    return (
+        User.objects.filter(memberships__organization=org)
+        .annotate(role_rank=role_rank)
+        .order_by('role_rank', 'first_name', 'email')
+        .distinct()
+    )
+
 
 def pick_round_robin_assignee(org):
     """Return the org member with the fewest active (open/pending) tickets."""
@@ -94,29 +127,8 @@ def send_ticket_notification(ticket, subject, message_body):
     except Exception:
         return False
 
-def require_org_manager(user):
-    membership = membership_for(user)
-    if not membership:
-        raise ValidationError({'detail': 'No organization found for this user.'})
-    if membership.role not in (Membership.ROLE_OWNER, Membership.ROLE_ADMIN):
-        raise PermissionDenied('Only workspace owners or admins can perform this action.')
-    return membership.organization, membership
 
-
-def ordered_org_users(org):
-    role_rank = Case(
-        When(memberships__role=Membership.ROLE_OWNER, then=Value(0)),
-        When(memberships__role=Membership.ROLE_ADMIN, then=Value(1)),
-        default=Value(2),
-        output_field=IntegerField(),
-    )
-    return (
-        User.objects.filter(memberships__organization=org)
-        .annotate(role_rank=role_rank)
-        .order_by('role_rank', 'first_name', 'email')
-        .distinct()
-    )
-
+# ==================== Auth & Account ====================
 
 class SignupView(APIView):
     permission_classes = [permissions.AllowAny]
@@ -187,6 +199,50 @@ def accept_invite(request):
     })
 
 
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def password_reset_request(request):
+    email = (request.data.get('email') or '').strip().lower()
+    if not email:
+        return Response({'detail': 'Email is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    user = User.objects.filter(email=email).first()
+    payload = {'detail': 'If an account exists for this email, a reset link has been prepared.'}
+
+    if user and django_settings.DEBUG:
+        payload['uid'] = urlsafe_base64_encode(force_bytes(user.pk))
+        payload['token'] = default_token_generator.make_token(user)
+
+    return Response(payload)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def password_reset_confirm(request):
+    uid = (request.data.get('uid') or '').strip()
+    reset_token = (request.data.get('token') or '').strip()
+    new_password = request.data.get('new_password') or ''
+
+    if not uid or not reset_token or len(new_password) < 8:
+        return Response(
+            {'detail': 'Valid uid, token, and a password of at least 8 characters are required.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        user_id = force_str(urlsafe_base64_decode(uid))
+        user = User.objects.get(pk=user_id)
+    except (TypeError, ValueError, OverflowError, User.DoesNotExist):
+        return Response({'detail': 'Invalid reset link.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if not default_token_generator.check_token(user, reset_token):
+        return Response({'detail': 'Reset token is invalid or expired.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    user.set_password(new_password)
+    user.save(update_fields=['password'])
+    return Response({'detail': 'Password updated successfully. You can now sign in.'})
+
+
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
 def me(request):
@@ -198,6 +254,8 @@ def me(request):
         'organization': OrganizationSerializer(org).data if org else None,
     })
 
+
+# ==================== Organization, Team & Audit ====================
 
 @api_view(['GET', 'PATCH'])
 @permission_classes([permissions.IsAuthenticated])
@@ -214,6 +272,14 @@ def organization_settings(request):
     serializer.save()
     log_audit(org, request.user, 'organization.updated', org.name, {'fields': list(request.data.keys())})
     return Response(serializer.data)
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def audit_logs(request):
+    org, _ = require_org_manager(request.user)
+    logs = AuditLog.objects.select_related('actor').filter(organization=org)[:50]
+    return Response(AuditLogSerializer(logs, many=True).data)
 
 
 @api_view(['GET'])
@@ -263,7 +329,10 @@ def team_invite(request):
     existing_user = User.objects.filter(email=email).first()
     if existing_user:
         if Membership.objects.filter(organization=org, user=existing_user).exists():
-            return Response({'detail': 'This person is already a member of your workspace.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {'detail': 'This person is already a member of your workspace.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         Membership.objects.create(organization=org, user=existing_user, role=role)
         TeamInvitation.objects.filter(
             organization=org, email=email, status=TeamInvitation.STATUS_PENDING
@@ -342,7 +411,10 @@ def team_member_detail(request, user_id):
         new_role = request.data.get('role')
         valid_roles = [Membership.ROLE_OWNER, Membership.ROLE_ADMIN, Membership.ROLE_AGENT]
         if new_role not in valid_roles:
-            return Response({'detail': 'Invalid role. Choose owner, admin, or agent.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {'detail': 'Invalid role. Choose owner, admin, or agent.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         if actor_membership.role != Membership.ROLE_OWNER and (
             target_membership.role == Membership.ROLE_OWNER or new_role == Membership.ROLE_OWNER
@@ -355,7 +427,13 @@ def team_member_detail(request, user_id):
         old_role = target_membership.role
         target_membership.role = new_role
         target_membership.save(update_fields=['role'])
-        log_audit(org, request.user, 'team.role_changed', target_membership.user.email, {'from': old_role, 'to': new_role})
+        log_audit(
+            org,
+            request.user,
+            'team.role_changed',
+            target_membership.user.email,
+            {'from': old_role, 'to': new_role},
+        )
         return Response(AgentSerializer(target_membership.user, context={'organization': org}).data)
 
     if target_membership.role == Membership.ROLE_OWNER:
@@ -391,6 +469,8 @@ def team_invitation_revoke(request, invite_id):
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+# ==================== Tickets & AI ====================
+
 class TicketViewSet(viewsets.ModelViewSet):
     serializer_class = TicketSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -414,6 +494,91 @@ class TicketViewSet(viewsets.ModelViewSet):
         if priority_filter and priority_filter != 'all':
             qs = qs.filter(priority=priority_filter)
         return qs
+
+    def perform_create(self, serializer):
+        org = organization_for(self.request.user)
+        if not org:
+            raise ValidationError({'detail': 'No organization found for this user.'})
+        ticket = serializer.save(organization=org, assignee=self.request.user)
+        initial_body = self.request.data.get('body', '').strip()
+        if initial_body:
+            Message.objects.create(ticket=ticket, author=None, body=initial_body, is_internal=False)
+        run_triggers_for_ticket(ticket, initial_body=initial_body)
+
+    def perform_update(self, serializer):
+        org = organization_for(self.request.user)
+        assignee = serializer.validated_data.get('assignee')
+        if assignee and not Membership.objects.filter(organization=org, user=assignee).exists():
+            raise ValidationError({'assignee': 'Assignee must belong to your organization.'})
+        serializer.save()
+
+    @action(detail=True, methods=['post'])
+    def messages(self, request, pk=None):
+        ticket = self.get_object()
+        serializer = MessageSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        msg = serializer.save(ticket=ticket, author=request.user)
+        ticket.save(update_fields=['updated_at'])
+        return Response(MessageSerializer(msg).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    def apply_macro(self, request, pk=None):
+        ticket = self.get_object()
+        macro_id = request.data.get('macro_id')
+        macro = Macro.objects.filter(
+            id=macro_id,
+            organization=ticket.organization,
+            is_active=True,
+        ).first()
+        if not macro:
+            return Response({'detail': 'Macro not found.'}, status=status.HTTP_404_NOT_FOUND)
+        ticket, msg = apply_macro_to_ticket(ticket, macro, request.user)
+        return Response({
+            'ticket': TicketSerializer(ticket).data,
+            'message': MessageSerializer(msg).data,
+        })
+
+    @action(detail=True, methods=['post'])
+    def ai_reply(self, request, pk=None):
+        ticket = self.get_object()
+        log = generate_cited_reply(ticket, user=request.user)
+        return Response(AIReplyLogSerializer(log).data)
+
+    @action(detail=True, methods=['post'])
+    def ai_reply_stream(self, request, pk=None):
+        ticket = self.get_object()
+
+        def event_stream():
+            log = generate_cited_reply(ticket, user=request.user)
+            words = (log.draft or '').split(' ')
+            for i, word in enumerate(words):
+                chunk = word if i == 0 else f' {word}'
+                yield f"data: {json.dumps({'type': 'token', 'content': chunk})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'log': AIReplyLogSerializer(log).data})}\n\n"
+
+        response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
+        response['Cache-Control'] = 'no-cache'
+        response['X-Accel-Buffering'] = 'no'
+        return response
+
+    @action(detail=True, methods=['post'])
+    def ai_feedback(self, request, pk=None):
+        ticket = self.get_object()
+        log_id = request.data.get('log_id')
+        rating = request.data.get('rating')
+        note = request.data.get('feedback_note', '').strip()
+
+        if rating not in (AIReplyLog.RATING_UP, AIReplyLog.RATING_DOWN):
+            return Response({'detail': 'Rating must be "up" or "down".'}, status=status.HTTP_400_BAD_REQUEST)
+
+        log = AIReplyLog.objects.filter(id=log_id, ticket=ticket, organization=ticket.organization).first()
+        if not log:
+            return Response({'detail': 'AI reply log not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        log.rating = rating
+        log.feedback_note = note
+        log.save(update_fields=['rating', 'feedback_note'])
+        return Response(AIReplyLogSerializer(log).data)
 
     @action(detail=False, methods=['post'])
     def bulk_update(self, request):
@@ -480,73 +645,8 @@ class TicketViewSet(viewsets.ModelViewSet):
             ])
         return response
 
-    def perform_create(self, serializer):
-        org = organization_for(self.request.user)
-        if not org:
-            raise ValidationError({'detail': 'No organization found for this user.'})
-        ticket = serializer.save(organization=org, assignee=self.request.user)
-        initial_body = self.request.data.get('body', '').strip()
-        if initial_body:
-            Message.objects.create(ticket=ticket, author=None, body=initial_body, is_internal=False)
 
-    def perform_update(self, serializer):
-        org = organization_for(self.request.user)
-        assignee = serializer.validated_data.get('assignee')
-        if assignee and not Membership.objects.filter(organization=org, user=assignee).exists():
-            raise ValidationError({'assignee': 'Assignee must belong to your organization.'})
-        serializer.save()
-
-    @action(detail=True, methods=['post'])
-    def messages(self, request, pk=None):
-        ticket = self.get_object()
-        serializer = MessageSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        msg = serializer.save(ticket=ticket, author=request.user)
-        ticket.save(update_fields=['updated_at'])
-        return Response(MessageSerializer(msg).data, status=status.HTTP_201_CREATED)
-
-    @action(detail=True, methods=['post'])
-    def ai_reply(self, request, pk=None):
-        ticket = self.get_object()
-        log = generate_cited_reply(ticket, user=request.user)
-        return Response(AIReplyLogSerializer(log).data)
-
-    @action(detail=True, methods=['post'])
-    def ai_reply_stream(self, request, pk=None):
-        ticket = self.get_object()
-
-        def event_stream():
-            log = generate_cited_reply(ticket, user=request.user)
-            words = (log.draft or '').split(' ')
-            for i, word in enumerate(words):
-                chunk = word if i == 0 else f' {word}'
-                yield f"data: {json.dumps({'type': 'token', 'content': chunk})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'log': AIReplyLogSerializer(log).data})}\n\n"
-
-        response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
-        response['Cache-Control'] = 'no-cache'
-        response['X-Accel-Buffering'] = 'no'
-        return response
-
-    @action(detail=True, methods=['post'])
-    def ai_feedback(self, request, pk=None):
-        ticket = self.get_object()
-        log_id = request.data.get('log_id')
-        rating = request.data.get('rating')
-        note = request.data.get('feedback_note', '').strip()
-
-        if rating not in (AIReplyLog.RATING_UP, AIReplyLog.RATING_DOWN):
-            return Response({'detail': 'Rating must be "up" or "down".'}, status=status.HTTP_400_BAD_REQUEST)
-
-        log = AIReplyLog.objects.filter(id=log_id, ticket=ticket, organization=ticket.organization).first()
-        if not log:
-            return Response({'detail': 'AI reply log not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-        log.rating = rating
-        log.feedback_note = note
-        log.save(update_fields=['rating', 'feedback_note'])
-        return Response(AIReplyLogSerializer(log).data)
-
+# ==================== Knowledge Base ====================
 
 class ArticleViewSet(viewsets.ModelViewSet):
     serializer_class = ArticleSerializer
@@ -608,6 +708,67 @@ class ArticleViewSet(viewsets.ModelViewSet):
         return Response(ArticleSerializer(article, context={'request': request}).data)
 
 
+# ==================== Workflows (OrbitDesk v2.0) ====================
+
+class MacroViewSet(viewsets.ModelViewSet):
+    serializer_class = MacroSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        org = organization_for(self.request.user)
+        if not org:
+            return Macro.objects.none()
+        return Macro.objects.filter(organization=org)
+
+    def perform_create(self, serializer):
+        org, _ = require_org_manager(self.request.user)
+        macro = serializer.save(organization=org)
+        log_audit(org, self.request.user, 'workflow.macro_created', macro.name)
+
+    def perform_update(self, serializer):
+        org, _ = require_org_manager(self.request.user)
+        serializer.save()
+        log_audit(org, self.request.user, 'workflow.macro_updated', serializer.instance.name)
+
+    def perform_destroy(self, instance):
+        org, _ = require_org_manager(self.request.user)
+        name = instance.name
+        instance.delete()
+        log_audit(org, self.request.user, 'workflow.macro_deleted', name)
+
+
+class TriggerRuleViewSet(viewsets.ModelViewSet):
+    serializer_class = TriggerRuleSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        org = organization_for(self.request.user)
+        if not org:
+            return TriggerRule.objects.none()
+        return TriggerRule.objects.filter(organization=org).select_related('action_assign_to')
+
+    def perform_create(self, serializer):
+        org, _ = require_org_manager(self.request.user)
+        assignee = serializer.validated_data.get('action_assign_to')
+        if assignee and not Membership.objects.filter(organization=org, user=assignee).exists():
+            raise ValidationError({'action_assign_to': 'Assignee must belong to your organization.'})
+        rule = serializer.save(organization=org)
+        log_audit(org, self.request.user, 'workflow.trigger_created', rule.name)
+
+    def perform_update(self, serializer):
+        org, _ = require_org_manager(self.request.user)
+        serializer.save()
+        log_audit(org, self.request.user, 'workflow.trigger_updated', serializer.instance.name)
+
+    def perform_destroy(self, instance):
+        org, _ = require_org_manager(self.request.user)
+        name = instance.name
+        instance.delete()
+        log_audit(org, self.request.user, 'workflow.trigger_deleted', name)
+
+
+# ==================== Dashboard Analytics ====================
+
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
 def dashboard(request):
@@ -652,13 +813,11 @@ def dashboard(request):
     trend_7d = []
     for offset in range(6, -1, -1):
         day = today - timedelta(days=offset)
-        created_count = qs.filter(created_at__date=day).count()
-        resolved_count = resolved_qs.filter(updated_at__date=day).count()
         trend_7d.append({
             'date': day.isoformat(),
             'label': day.strftime('%a'),
-            'created': created_count,
-            'resolved': resolved_count,
+            'created': qs.filter(created_at__date=day).count(),
+            'resolved': resolved_qs.filter(updated_at__date=day).count(),
         })
 
     memberships = Membership.objects.select_related('user').filter(organization=org)
@@ -713,57 +872,7 @@ def dashboard(request):
     })
 
 
-@api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
-def audit_logs(request):
-    org, _ = require_org_manager(request.user)
-    logs = AuditLog.objects.select_related('actor').filter(organization=org)[:50]
-    return Response(AuditLogSerializer(logs, many=True).data)
-
-
-@api_view(['POST'])
-@permission_classes([permissions.AllowAny])
-def password_reset_request(request):
-    email = (request.data.get('email') or '').strip().lower()
-    if not email:
-        return Response({'detail': 'Email is required.'}, status=status.HTTP_400_BAD_REQUEST)
-
-    user = User.objects.filter(email=email).first()
-    payload = {'detail': 'If an account exists for this email, a reset link has been prepared.'}
-
-    if user and django_settings.DEBUG:
-        payload['uid'] = urlsafe_base64_encode(force_bytes(user.pk))
-        payload['token'] = default_token_generator.make_token(user)
-
-    return Response(payload)
-
-
-@api_view(['POST'])
-@permission_classes([permissions.AllowAny])
-def password_reset_confirm(request):
-    uid = (request.data.get('uid') or '').strip()
-    reset_token = (request.data.get('token') or '').strip()
-    new_password = request.data.get('new_password') or ''
-
-    if not uid or not reset_token or len(new_password) < 8:
-        return Response(
-            {'detail': 'Valid uid, token, and a password of at least 8 characters are required.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    try:
-        user_id = force_str(urlsafe_base64_decode(uid))
-        user = User.objects.get(pk=user_id)
-    except (TypeError, ValueError, OverflowError, User.DoesNotExist):
-        return Response({'detail': 'Invalid reset link.'}, status=status.HTTP_400_BAD_REQUEST)
-
-    if not default_token_generator.check_token(user, reset_token):
-        return Response({'detail': 'Reset token is invalid or expired.'}, status=status.HTTP_400_BAD_REQUEST)
-
-    user.set_password(new_password)
-    user.save(update_fields=['password'])
-    return Response({'detail': 'Password updated successfully. You can now sign in.'})
-
+# ==================== Public Portal & Inbound Email ====================
 
 @api_view(['GET'])
 @permission_classes([permissions.AllowAny])
@@ -812,6 +921,7 @@ def public_portal_submit(request, slug):
         tags=['portal'],
     )
     Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
+    run_triggers_for_ticket(ticket, initial_body=body)
     log_audit(org, None, 'ticket.portal_created', ticket.subject, {'requester': requester_email})
     send_ticket_notification(
         ticket,
@@ -859,6 +969,7 @@ def inbound_email_webhook(request, slug):
         tags=['email'],
     )
     Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
+    run_triggers_for_ticket(ticket, initial_body=body)
     log_audit(org, None, 'ticket.email_ingested', ticket.subject, {'from': from_email})
 
     return Response({

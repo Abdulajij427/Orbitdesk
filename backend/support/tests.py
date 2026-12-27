@@ -311,3 +311,65 @@ def test_customer_portal_and_inbound_email_webhook_with_round_robin():
     t2 = Ticket.objects.get(id=hook.data['id'])
     assert 'email' in t2.tags
     assert t2.assignee_id == owner_auth['user']['id']    
+
+@pytest.mark.django_db
+def test_orbitdesk_v2_triggers_and_macros_workflow_engine():
+    anon = APIClient()
+    owner_auth = _signup(anon, 'Owner', 'v2@orb.test', 'OrbitV2')
+    owner = _auth_client(owner_auth['access'])
+
+    # Create a trigger rule: subject contains "refund" -> urgent + billing tag
+    tr = owner.post(
+        '/api/triggers/',
+        {
+            'name': 'Escalate Refunds',
+            'condition_field': 'subject',
+            'condition_operator': 'contains',
+            'condition_value': 'refund',
+            'action_set_priority': 'urgent',
+            'action_add_tag': 'billing',
+        },
+        format='json',
+    )
+    assert tr.status_code == 201
+    trigger_id = tr.data['id']
+
+    # Creating a matching ticket automatically fires the trigger
+    ticket = owner.post(
+        '/api/tickets/',
+        {
+            'subject': 'Need urgent refund for invoice',
+            'requester_name': 'Asha',
+            'requester_email': 'asha@c.test',
+            'priority': 'low',
+        },
+        format='json',
+    )
+    assert ticket.status_code == 201
+    t = Ticket.objects.get(id=ticket.data['id'])
+    assert t.priority == 'urgent'
+    assert 'billing' in t.tags
+    assert owner.get(f'/api/triggers/{trigger_id}/').data['execution_count'] == 1
+
+    # Create a 1-click Macro and apply it to the ticket
+    macro = owner.post(
+        '/api/macros/',
+        {
+            'name': 'Refund Approved',
+            'body': 'Your refund has been processed and will reflect in 3-5 business days.',
+            'set_status': 'resolved',
+            'add_tag': 'refund-done',
+        },
+        format='json',
+    )
+    assert macro.status_code == 201
+
+    applied = owner.post(
+        f'/api/tickets/{t.id}/apply_macro/',
+        {'macro_id': macro.data['id']},
+        format='json',
+    )
+    assert applied.status_code == 200
+    assert applied.data['ticket']['status'] == 'resolved'
+    assert 'refund-done' in applied.data['ticket']['tags']
+    assert '3-5 business days' in applied.data['message']['body']

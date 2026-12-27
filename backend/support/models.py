@@ -254,3 +254,67 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f'{self.action} ({self.organization})'
+
+
+class Macro(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='macros')
+    name = models.CharField(max_length=120)
+    body = models.TextField()
+    set_status = models.CharField(max_length=20, choices=Ticket.STATUS_CHOICES, blank=True, default='')
+    set_priority = models.CharField(max_length=20, choices=Ticket.PRIORITY_CHOICES, blank=True, default='')
+    add_tag = models.CharField(max_length=40, blank=True, default='')
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return f'{self.name} ({self.organization})'
+
+
+class TriggerRule(models.Model):
+    FIELD_SUBJECT = 'subject'
+    FIELD_BODY = 'body'
+    FIELD_EMAIL = 'requester_email'
+    FIELD_PRIORITY = 'priority'
+    FIELD_CHOICES = [
+        (FIELD_SUBJECT, 'Subject'),
+        (FIELD_BODY, 'Message body'),
+        (FIELD_EMAIL, 'Customer email'),
+        (FIELD_PRIORITY, 'Priority'),
+    ]
+
+    OP_CONTAINS = 'contains'
+    OP_EQUALS = 'equals'
+    OP_CHOICES = [
+        (OP_CONTAINS, 'Contains'),
+        (OP_EQUALS, 'Equals'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='triggers')
+    name = models.CharField(max_length=140)
+    is_active = models.BooleanField(default=True)
+    condition_field = models.CharField(max_length=24, choices=FIELD_CHOICES, default=FIELD_SUBJECT)
+    condition_operator = models.CharField(max_length=16, choices=OP_CHOICES, default=OP_CONTAINS)
+    condition_value = models.CharField(max_length=160)
+    action_set_status = models.CharField(max_length=20, choices=Ticket.STATUS_CHOICES, blank=True, default='')
+    action_set_priority = models.CharField(max_length=20, choices=Ticket.PRIORITY_CHOICES, blank=True, default='')
+    action_add_tag = models.CharField(max_length=40, blank=True, default='')
+    action_assign_to = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='trigger_rules',
+    )
+    execution_count = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.name} ({self.organization})'    
