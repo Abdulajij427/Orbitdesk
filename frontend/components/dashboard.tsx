@@ -108,11 +108,11 @@ export function Dashboard() {
         <div className="welcome-copy">
           <strong>Support intelligence, in one calm workspace.</strong>
           <span>
-            Create tickets, build your private knowledge base, and draft context-aware replies without leaving OrbitDesk.
+            Create tickets, automate workflows, deploy your live chat widget, and let OrbitDesk AI resolve confident requests automatically.
           </span>
         </div>
-        <Link href="/knowledge" className="banner-link">
-          Open knowledge base <ArrowUpRight size={14} />
+        <Link href="/workflows" className="banner-link">
+          Open workflows <ArrowUpRight size={14} />
         </Link>
       </div>
 
@@ -184,7 +184,11 @@ export function Dashboard() {
           </div>
           <div className="od-trend-chart">
             {trend.map((point) => (
-              <div className="od-trend-col" key={point.date} title={`${point.date}: ${point.created} created, ${point.resolved} resolved`}>
+              <div
+                className="od-trend-col"
+                key={point.date}
+                title={`${point.date}: ${point.created} created, ${point.resolved} resolved`}
+              >
                 <div className="od-trend-bars">
                   <span
                     className="od-trend-bar created"
@@ -243,6 +247,78 @@ export function Dashboard() {
                 )}
               </tbody>
             </table>
+          </div>
+        </section>
+      </div>
+
+      <div className="od-metrics-row">
+        <section className="panel od-metric-card">
+          <div className="panel-header">
+            <div>
+              <h2>Autonomous AI & CSAT</h2>
+              <p>Live v3.0 customer satisfaction & auto-resolution</p>
+            </div>
+          </div>
+          <div className="od-health-grid">
+            <div className="od-health-tile good">
+              <Sparkles size={17} />
+              <strong>{data?.ai_resolved_count ?? 0}</strong>
+              <span>Auto-resolved by AI</span>
+            </div>
+            <div className="od-health-tile">
+              <ThumbsUp size={17} />
+              <strong>{data?.csat_score != null ? `${data.csat_score}%` : "—"}</strong>
+              <span>CSAT score</span>
+            </div>
+            <div className="od-health-tile good">
+              <CheckCircle2 size={17} />
+              <strong>{data?.csat_good_count ?? 0}</strong>
+              <span>Good ratings</span>
+            </div>
+            <div className="od-health-tile warn">
+              <ThumbsDown size={17} />
+              <strong>{data?.csat_bad_count ?? 0}</strong>
+              <span>Needs work ratings</span>
+            </div>
+          </div>
+        </section>
+
+        <section className="panel od-metric-card">
+          <div className="panel-header">
+            <div>
+              <h2>Omnichannel intake</h2>
+              <p>Tickets by source channel</p>
+            </div>
+          </div>
+          <div className="od-priority-bars">
+            {(
+              [
+                ["portal", "Web Portal"],
+                ["widget", "Live Chat Widget"],
+                ["email", "Email"],
+                ["whatsapp", "WhatsApp"],
+                ["api", "Manual / API"],
+              ] as const
+            ).map(([key, label]) => {
+              const count = data?.channel_breakdown?.[key] ?? 0;
+              const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+              return (
+                <div className="od-bar-item" key={key}>
+                  <div className="od-bar-label">
+                    <span>{label}</span>
+                    <strong>
+                      {count} <small>({pct}%)</small>
+                    </strong>
+                  </div>
+                  <div className="od-bar-track">
+                    <span
+                      className="od-bar-fill"
+                      style={{ width: `${Math.max(pct, count > 0 ? 4 : 0)}%`, background: "#7c3aed" }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </section>
       </div>

@@ -10,6 +10,8 @@ export type Organization = {
   ai_reply_limit: number;
   brand_color?: string;
   plan_tier?: 'free' | 'pro' | 'enterprise';
+  auto_resolve_enabled?: boolean;
+  auto_resolve_threshold?: number;
   created_at?: string;
 };
 
@@ -53,6 +55,10 @@ export type Ticket = {
   assignee: number | null;
   assignee_name: string | null;
   tags: string[];
+  channel?: 'api' | 'portal' | 'email' | 'widget' | 'whatsapp';
+  ai_resolved?: boolean;
+  csat_rating?: 'good' | 'bad' | null;
+  csat_comment?: string;
   created_at: string;
   updated_at: string;
   messages: Message[];
@@ -102,9 +108,13 @@ export type DashboardData = {
   closed_tickets: number;
   unassigned_tickets: number;
   ai_assisted_replies: number;
+  ai_resolved_count?: number;
   ai_reply_limit: number;
   ai_helpful_count: number;
   ai_downvote_count: number;
+  csat_score?: number | null;
+  csat_good_count?: number;
+  csat_bad_count?: number;
   resolution_rate: number;
   avg_resolution_hours: number | null;
   team_count: number;
@@ -115,6 +125,13 @@ export type DashboardData = {
     medium: number;
     high: number;
     urgent: number;
+  };
+  channel_breakdown?: {
+    portal: number;
+    email: number;
+    widget: number;
+    whatsapp: number;
+    api: number;
   };
   trend_7d: TrendPoint[];
   agent_workload: AgentWorkloadRow[];
@@ -155,6 +172,33 @@ export type Article = {
   error_message: string;
   created_at: string;
   updated_at: string;
+};
+
+export type Macro = {
+  id: string;
+  name: string;
+  body: string;
+  set_status: '' | Ticket['status'];
+  set_priority: '' | Ticket['priority'];
+  add_tag: string;
+  is_active: boolean;
+  created_at: string;
+};
+
+export type TriggerRule = {
+  id: string;
+  name: string;
+  is_active: boolean;
+  condition_field: 'subject' | 'body' | 'requester_email' | 'priority';
+  condition_operator: 'contains' | 'equals';
+  condition_value: string;
+  action_set_status: '' | Ticket['status'];
+  action_set_priority: '' | Ticket['priority'];
+  action_add_tag: string;
+  action_assign_to: number | null;
+  action_assign_to_name: string | null;
+  execution_count: number;
+  created_at: string;
 };
 
 export function token(): string | null {
@@ -209,7 +253,19 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 export const getMe = () => api<UserProfile>('/me/');
 
 export const updateOrganization = (
-  data: Partial<Pick<Organization, 'name' | 'slug' | 'timezone' | 'ai_reply_limit' | 'brand_color' | 'plan_tier'>>
+  data: Partial<
+    Pick<
+      Organization,
+      | 'name'
+      | 'slug'
+      | 'timezone'
+      | 'ai_reply_limit'
+      | 'brand_color'
+      | 'plan_tier'
+      | 'auto_resolve_enabled'
+      | 'auto_resolve_threshold'
+    >
+  >
 ) =>
   api<Organization>('/organization/', {
     method: 'PATCH',
@@ -217,9 +273,7 @@ export const updateOrganization = (
   });
 
 export const getAuditLogs = () => api<AuditLogEntry[]>('/audit-logs/');
-
 export const getDashboard = () => api<DashboardData>('/dashboard/');
-
 export const getAgents = () => api<Agent[]>('/agents/');
 
 export const getTeam = () =>
@@ -277,6 +331,32 @@ export const updateTicket = (
     body: JSON.stringify(data),
   });
 
+export const bulkUpdateTickets = (
+  ids: string[],
+  data: { status?: Ticket['status']; priority?: Ticket['priority'] }
+) =>
+  api<{ updated: number }>('/tickets/bulk_update/', {
+    method: 'POST',
+    body: JSON.stringify({ ids, ...data }),
+  });
+
+export async function downloadTicketsCsv(query = '') {
+  const authToken = token();
+  const res = await fetch(`${API_URL}/tickets/export_csv/${query}`, {
+    headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+  });
+  if (!res.ok) throw new Error('Failed to export tickets CSV.');
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'orbitdesk-tickets.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export const postTicketMessage = (
   id: string,
   data: { body: string; is_internal: boolean }
@@ -321,59 +401,6 @@ export const reindexArticle = (id: string) =>
 
 export const deleteArticle = (id: string) =>
   api<void>(`/articles/${id}/`, { method: 'DELETE' });
-
-export const bulkUpdateTickets = (
-  ids: string[],
-  data: { status?: Ticket['status']; priority?: Ticket['priority'] }
-) =>
-  api<{ updated: number }>('/tickets/bulk_update/', {
-    method: 'POST',
-    body: JSON.stringify({ ids, ...data }),
-  });
-
-export async function downloadTicketsCsv(query = '') {
-  const authToken = token();
-  const res = await fetch(`${API_URL}/tickets/export_csv/${query}`, {
-    headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
-  });
-  if (!res.ok) throw new Error('Failed to export tickets CSV.');
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'orbitdesk-tickets.csv';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-}
-
-export type Macro = {
-  id: string;
-  name: string;
-  body: string;
-  set_status: '' | Ticket['status'];
-  set_priority: '' | Ticket['priority'];
-  add_tag: string;
-  is_active: boolean;
-  created_at: string;
-};
-
-export type TriggerRule = {
-  id: string;
-  name: string;
-  is_active: boolean;
-  condition_field: 'subject' | 'body' | 'requester_email' | 'priority';
-  condition_operator: 'contains' | 'equals';
-  condition_value: string;
-  action_set_status: '' | Ticket['status'];
-  action_set_priority: '' | Ticket['priority'];
-  action_add_tag: string;
-  action_assign_to: number | null;
-  action_assign_to_name: string | null;
-  execution_count: number;
-  created_at: string;
-};
 
 export const getMacros = () => api<Macro[]>('/macros/');
 export const createMacro = (data: Partial<Macro>) =>
