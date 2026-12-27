@@ -265,3 +265,49 @@ def test_audit_logs_password_reset_bulk_update_and_csv_export():
         format='json',
     )
     assert login.status_code == 200    
+
+
+@pytest.mark.django_db
+def test_customer_portal_and_inbound_email_webhook_with_round_robin():
+    anon = APIClient()
+    owner_auth = _signup(anon, 'Owner', 'p9@orb.test', 'PortalOrg')
+    owner = _auth_client(owner_auth['access'])
+    slug = owner.get('/api/me/').data['organization']['slug']
+
+    # Public portal info loads without auth
+    info = anon.get(f'/api/public/portal/{slug}/')
+    assert info.status_code == 200
+    assert info.data['name'] == 'PortalOrg'
+
+    # Customer submits a ticket on the public portal
+    sub = anon.post(
+        f'/api/public/portal/{slug}/tickets/',
+        {
+            'subject': 'Cannot reset MFA',
+            'requester_name': 'Neha',
+            'requester_email': 'neha@customer.test',
+            'body': 'My authenticator code stopped working.',
+            'priority': 'high',
+        },
+        format='json',
+    )
+    assert sub.status_code == 201
+    t1 = Ticket.objects.get(id=sub.data['id'])
+    assert 'portal' in t1.tags
+    assert t1.assignee_id == owner_auth['user']['id']
+
+    # Inbound email webhook creates a ticket automatically
+    hook = anon.post(
+        f'/api/webhooks/inbound-email/{slug}/',
+        {
+            'from_email': 'rahul@customer.test',
+            'from_name': 'Rahul',
+            'subject': 'Invoice copy needed',
+            'body': 'Please send last month PDF invoice.',
+        },
+        format='json',
+    )
+    assert hook.status_code == 201
+    t2 = Ticket.objects.get(id=hook.data['id'])
+    assert 'email' in t2.tags
+    assert t2.assignee_id == owner_auth['user']['id']    

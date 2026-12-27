@@ -18,13 +18,14 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
-
+from django.core.mail import send_mail
 from .models import (
     AIReplyLog,
     AuditLog,
     KnowledgeArticle,
     Membership,
     Message,
+    Organization,
     TeamInvitation,
     Ticket,
 )
@@ -66,6 +67,32 @@ def log_audit(org, actor, action, target='', metadata=None):
         metadata=metadata or {},
     )
 
+def pick_round_robin_assignee(org):
+    """Return the org member with the fewest active (open/pending) tickets."""
+    memberships = list(Membership.objects.select_related('user').filter(organization=org))
+    if not memberships:
+        return None
+    best = min(
+        memberships,
+        key=lambda m: Ticket.objects.filter(
+            organization=org,
+            assignee=m.user,
+            status__in=[Ticket.STATUS_OPEN, Ticket.STATUS_PENDING],
+        ).count(),
+    )
+    return best.user
+
+
+def send_ticket_notification(ticket, subject, message_body):
+    """Send email notification when SMTP EMAIL_HOST is configured; fail silently otherwise."""
+    if not os.getenv('EMAIL_HOST', '').strip():
+        return False
+    try:
+        from_email = os.getenv('DEFAULT_FROM_EMAIL', 'support@orbitdesk.local')
+        send_mail(subject, message_body, from_email, [ticket.requester_email], fail_silently=True)
+        return True
+    except Exception:
+        return False
 
 def require_org_manager(user):
     membership = membership_for(user)
@@ -736,3 +763,107 @@ def password_reset_confirm(request):
     user.set_password(new_password)
     user.save(update_fields=['password'])
     return Response({'detail': 'Password updated successfully. You can now sign in.'})
+
+
+@api_view(['GET'])
+@permission_classes([permissions.AllowAny])
+def public_portal_info(request, slug):
+    org = Organization.objects.filter(slug=slug).first()
+    if not org:
+        return Response({'detail': 'Support portal not found.'}, status=status.HTTP_404_NOT_FOUND)
+    return Response({
+        'name': org.name,
+        'slug': org.slug,
+        'brand_color': org.brand_color,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def public_portal_submit(request, slug):
+    org = Organization.objects.filter(slug=slug).first()
+    if not org:
+        return Response({'detail': 'Support portal not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    subject = (request.data.get('subject') or '').strip()
+    requester_name = (request.data.get('requester_name') or '').strip()
+    requester_email = (request.data.get('requester_email') or '').strip().lower()
+    body = (request.data.get('body') or '').strip()
+    priority = request.data.get('priority') or Ticket.PRIORITY_MEDIUM
+
+    if not subject or not requester_name or not requester_email or not body:
+        return Response(
+            {'detail': 'Subject, name, email, and message are required.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    valid_priorities = [choice[0] for choice in Ticket.PRIORITY_CHOICES]
+    if priority not in valid_priorities:
+        priority = Ticket.PRIORITY_MEDIUM
+
+    assignee = pick_round_robin_assignee(org)
+    ticket = Ticket.objects.create(
+        organization=org,
+        subject=subject[:240],
+        requester_name=requester_name[:160],
+        requester_email=requester_email,
+        priority=priority,
+        assignee=assignee,
+        tags=['portal'],
+    )
+    Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
+    log_audit(org, None, 'ticket.portal_created', ticket.subject, {'requester': requester_email})
+    send_ticket_notification(
+        ticket,
+        f'[{org.name}] Ticket received: {ticket.subject}',
+        f'Hi {requester_name},\n\nWe received your request (Ticket #{str(ticket.id)[:8]}). Our team will reply soon.\n\n— {org.name} Support',
+    )
+
+    return Response({
+        'id': str(ticket.id),
+        'reference': str(ticket.id)[:8].upper(),
+        'subject': ticket.subject,
+        'status': ticket.status,
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def inbound_email_webhook(request, slug):
+    org = Organization.objects.filter(slug=slug).first()
+    if not org:
+        return Response({'detail': 'Workspace not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    expected_secret = os.getenv('INBOUND_WEBHOOK_SECRET', '').strip()
+    if expected_secret:
+        provided = (request.headers.get('X-Webhook-Secret') or '').strip()
+        if provided != expected_secret:
+            return Response({'detail': 'Invalid webhook secret.'}, status=status.HTTP_403_FORBIDDEN)
+
+    from_email = (request.data.get('from_email') or '').strip().lower()
+    from_name = (request.data.get('from_name') or '').strip() or (from_email.split('@')[0] if from_email else 'Customer')
+    subject = (request.data.get('subject') or 'Support email').strip()
+    body = (request.data.get('body') or '').strip()
+
+    if not from_email or not body:
+        return Response({'detail': 'from_email and body are required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    assignee = pick_round_robin_assignee(org)
+    ticket = Ticket.objects.create(
+        organization=org,
+        subject=subject[:240],
+        requester_name=from_name[:160],
+        requester_email=from_email,
+        priority=Ticket.PRIORITY_MEDIUM,
+        assignee=assignee,
+        tags=['email'],
+    )
+    Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
+    log_audit(org, None, 'ticket.email_ingested', ticket.subject, {'from': from_email})
+
+    return Response({
+        'id': str(ticket.id),
+        'subject': ticket.subject,
+        'assignee_id': assignee.id if assignee else None,
+        'status': ticket.status,
+    }, status=status.HTTP_201_CREATED)
