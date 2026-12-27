@@ -248,6 +248,7 @@ export const createTicket = (data: {
   requester_email: string;
   priority?: Ticket['priority'];
   body?: string;
+  tags?: string[];
 }) =>
   api<Ticket>('/tickets/', {
     method: 'POST',
@@ -307,3 +308,29 @@ export const reindexArticle = (id: string) =>
 
 export const deleteArticle = (id: string) =>
   api<void>(`/articles/${id}/`, { method: 'DELETE' });
+
+export const bulkUpdateTickets = (
+  ids: string[],
+  data: { status?: Ticket['status']; priority?: Ticket['priority'] }
+) =>
+  api<{ updated: number }>('/tickets/bulk_update/', {
+    method: 'POST',
+    body: JSON.stringify({ ids, ...data }),
+  });
+
+export async function downloadTicketsCsv(query = '') {
+  const authToken = token();
+  const res = await fetch(`${API_URL}/tickets/export_csv/${query}`, {
+    headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+  });
+  if (!res.ok) throw new Error('Failed to export tickets CSV.');
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'orbitdesk-tickets.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}

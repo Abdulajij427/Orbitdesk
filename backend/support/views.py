@@ -1,4 +1,6 @@
 import os
+import csv
+from django.http import HttpResponse
 from datetime import timedelta
 from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
@@ -371,6 +373,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         qs = Ticket.objects.filter(organization=org).select_related('assignee').prefetch_related('messages__author')
         search = self.request.query_params.get('search', '').strip()
         status_filter = self.request.query_params.get('status', '').strip()
+        priority_filter = self.request.query_params.get('priority', '').strip()
         if search:
             qs = qs.filter(
                 Q(subject__icontains=search)
@@ -379,7 +382,74 @@ class TicketViewSet(viewsets.ModelViewSet):
             )
         if status_filter and status_filter != 'all':
             qs = qs.filter(status=status_filter)
+        if priority_filter and priority_filter != 'all':
+            qs = qs.filter(priority=priority_filter)
         return qs
+
+    @action(detail=False, methods=['post'])
+    def bulk_update(self, request):
+        org = organization_for(request.user)
+        if not org:
+            return Response({'detail': 'No organization found.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        ids = request.data.get('ids') or []
+        if not isinstance(ids, list) or not ids:
+            return Response({'detail': 'Select at least one ticket.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        updates = {}
+        new_status = request.data.get('status')
+        new_priority = request.data.get('priority')
+
+        if new_status:
+            valid_statuses = [choice[0] for choice in Ticket.STATUS_CHOICES]
+            if new_status not in valid_statuses:
+                return Response({'detail': 'Invalid status.'}, status=status.HTTP_400_BAD_REQUEST)
+            updates['status'] = new_status
+
+        if new_priority:
+            valid_priorities = [choice[0] for choice in Ticket.PRIORITY_CHOICES]
+            if new_priority not in valid_priorities:
+                return Response({'detail': 'Invalid priority.'}, status=status.HTTP_400_BAD_REQUEST)
+            updates['priority'] = new_priority
+
+        if not updates:
+            return Response({'detail': 'Provide status or priority to update.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        updates['updated_at'] = timezone.now()
+        updated_count = Ticket.objects.filter(organization=org, id__in=ids).update(**updates)
+        log_audit(org, request.user, 'tickets.bulk_updated', f'{updated_count} ticket(s)', {
+            k: v for k, v in updates.items() if k != 'updated_at'
+        })
+        return Response({'updated': updated_count})
+
+    @action(detail=False, methods=['get'])
+    def export_csv(self, request):
+        qs = self.get_queryset()
+        response = HttpResponse(content_type='text/csv')
+        response['Content-Disposition'] = 'attachment; filename="orbitdesk-tickets.csv"'
+
+        writer = csv.writer(response)
+        writer.writerow([
+            'ID', 'Subject', 'Customer Name', 'Customer Email',
+            'Status', 'Priority', 'Assignee', 'Tags', 'Created At', 'Updated At',
+        ])
+        for t in qs:
+            assignee_name = ''
+            if t.assignee:
+                assignee_name = f'{t.assignee.first_name} {t.assignee.last_name}'.strip() or t.assignee.email
+            writer.writerow([
+                str(t.id),
+                t.subject,
+                t.requester_name,
+                t.requester_email,
+                t.status,
+                t.priority,
+                assignee_name or 'Unassigned',
+                ', '.join(t.tags or []),
+                t.created_at.isoformat(),
+                t.updated_at.isoformat(),
+            ])
+        return response
 
     def perform_create(self, serializer):
         org = organization_for(self.request.user)
