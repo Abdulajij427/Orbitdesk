@@ -1,6 +1,11 @@
+import secrets
 import uuid
 from django.conf import settings
 from django.db import models
+
+
+def _default_webhook_secret():
+    return f'whsec_{secrets.token_hex(16)}'
 
 
 class Organization(models.Model):
@@ -130,6 +135,8 @@ class Ticket(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='tickets')
+    reference_code = models.CharField(max_length=20, blank=True, default='', db_index=True)
+    external_thread_id = models.CharField(max_length=255, blank=True, default='', db_index=True)
     subject = models.CharField(max_length=240)
     requester_name = models.CharField(max_length=160)
     requester_email = models.EmailField()
@@ -153,11 +160,36 @@ class Ticket(models.Model):
     class Meta:
         ordering = ['-updated_at']
 
+    def save(self, *args, **kwargs):
+        if not self.reference_code:
+            self.reference_code = f'OD-{str(self.id)[:8].upper()}'
+        super().save(*args, **kwargs)
+
     def __str__(self):
-        return self.subject
+        return f'[{self.reference_code}] {self.subject}'
 
 
 class Message(models.Model):
+    DIR_INBOUND = 'inbound'
+    DIR_OUTBOUND = 'outbound'
+    DIR_INTERNAL = 'internal'
+    DIR_CHOICES = [
+        (DIR_INBOUND, 'Inbound'),
+        (DIR_OUTBOUND, 'Outbound'),
+        (DIR_INTERNAL, 'Internal'),
+    ]
+
+    DELIVERY_PENDING = 'pending'
+    DELIVERY_SENT = 'sent'
+    DELIVERY_DELIVERED = 'delivered'
+    DELIVERY_FAILED = 'failed'
+    DELIVERY_CHOICES = [
+        (DELIVERY_PENDING, 'Pending'),
+        (DELIVERY_SENT, 'Sent'),
+        (DELIVERY_DELIVERED, 'Delivered'),
+        (DELIVERY_FAILED, 'Failed'),
+    ]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name='messages')
     author = models.ForeignKey(
@@ -169,10 +201,30 @@ class Message(models.Model):
     )
     body = models.TextField()
     is_internal = models.BooleanField(default=False)
+    direction = models.CharField(max_length=12, choices=DIR_CHOICES, default=DIR_OUTBOUND)
+    channel = models.CharField(max_length=20, choices=Ticket.CHANNEL_CHOICES, default='api')
+    external_message_id = models.CharField(max_length=255, blank=True, default='', db_index=True)
+    delivery_status = models.CharField(max_length=16, choices=DELIVERY_CHOICES, default=DELIVERY_SENT)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ['created_at']
+
+
+class MessageAttachment(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    message = models.ForeignKey(Message, on_delete=models.CASCADE, related_name='attachments')
+    file = models.FileField(upload_to='ticket_attachments/')
+    filename = models.CharField(max_length=240)
+    content_type = models.CharField(max_length=120, blank=True, default='')
+    file_size = models.PositiveIntegerField(default=0)
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['uploaded_at']
+
+    def __str__(self):
+        return self.filename
 
 
 class KnowledgeArticle(models.Model):
@@ -411,3 +463,53 @@ class ProposedAction(models.Model):
 
     def __str__(self):
         return f'{self.title} [{self.status}]'
+
+
+class ActionConnector(models.Model):
+    TYPE_SLACK = 'slack'
+    TYPE_STRIPE = 'stripe'
+    TYPE_GENERIC = 'generic_webhook'
+    TYPE_CHOICES = [
+        (TYPE_SLACK, 'Slack Webhook'),
+        (TYPE_STRIPE, 'Stripe Action Webhook'),
+        (TYPE_GENERIC, 'Generic Signed Webhook'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='action_connectors')
+    name = models.CharField(max_length=120)
+    connector_type = models.CharField(max_length=24, choices=TYPE_CHOICES, default=TYPE_GENERIC)
+    endpoint_url = models.URLField(max_length=500)
+    signing_secret = models.CharField(max_length=128, default=_default_webhook_secret)
+    event_types = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True)
+    last_status_code = models.IntegerField(null=True, blank=True)
+    last_triggered_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.name} ({self.connector_type})'
+
+
+class ActionDelivery(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    connector = models.ForeignKey(ActionConnector, on_delete=models.CASCADE, related_name='deliveries')
+    proposed_action = models.ForeignKey(
+        ProposedAction,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='deliveries',
+    )
+    idempotency_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    request_payload = models.JSONField(default=dict, blank=True)
+    response_status = models.IntegerField(null=True, blank=True)
+    response_body = models.TextField(blank=True, default='')
+    success = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']

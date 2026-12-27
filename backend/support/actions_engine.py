@@ -1,6 +1,7 @@
 import re
 from django.utils import timezone
 
+from .connectors import dispatch_action_webhooks
 from .models import AuditLog, Message, ProposedAction, Ticket
 
 HIGH_RISK_TYPES = {
@@ -20,20 +21,11 @@ def compute_risk_level(action_type, amount=None, max_auto_amount=50.0):
     if action_type in FINANCIAL_TYPES:
         if amount is not None and amount > max_auto_amount:
             return ProposedAction.RISK_HIGH
-        if amount is not None and amount > (max_auto_amount * 0.5):
-            return ProposedAction.RISK_MEDIUM
         return ProposedAction.RISK_MEDIUM
-    if action_type == ProposedAction.TYPE_ESCALATE:
-        return ProposedAction.RISK_LOW
     return ProposedAction.RISK_LOW
 
 
 def evaluate_guardrails(org, action_type, risk_level, confidence, amount=None):
-    """
-    Returns (can_auto_execute: bool, reason: str)
-    Human-in-the-loop safety first: ambiguous, high-risk, or over-limit actions
-    always route to the Pending Approvals queue.
-    """
     if not org.ai_actions_enabled:
         return False, 'Workspace AI Action Engine is paused; manual review required.'
 
@@ -76,6 +68,8 @@ def execute_proposed_action(proposed_action, actor=None):
             author=actor,
             body=f'[Action Executed] Ticket priority escalated to {target_priority.upper()}.',
             is_internal=True,
+            direction=Message.DIR_INTERNAL,
+            channel='api',
         )
         result['summary'] = f'Priority updated to {target_priority}'
 
@@ -90,6 +84,8 @@ def execute_proposed_action(proposed_action, actor=None):
             author=actor,
             body='[Action Executed] Ticket marked resolved via OrbitDesk Action Engine.',
             is_internal=True,
+            direction=Message.DIR_INTERNAL,
+            channel='api',
         )
         result['summary'] = 'Ticket marked resolved'
 
@@ -106,12 +102,16 @@ def execute_proposed_action(proposed_action, actor=None):
             author=actor,
             body=f'Hi {ticket.requester_name},\n\nWe have approved your {label.lower()} of {amt_str}. You will see it reflected on your account shortly.',
             is_internal=False,
+            direction=Message.DIR_OUTBOUND,
+            channel=ticket.channel,
         )
         Message.objects.create(
             ticket=ticket,
             author=actor,
             body=f'[Guardrail Action Executed] {label} ({amt_str}) approved and logged.',
             is_internal=True,
+            direction=Message.DIR_INTERNAL,
+            channel='api',
         )
         result['summary'] = f'{label} of {amt_str} processed'
 
@@ -126,6 +126,8 @@ def execute_proposed_action(proposed_action, actor=None):
             author=actor,
             body=f'Hi {ticket.requester_name},\n\nYour subscription cancellation request has been processed and confirmed.',
             is_internal=False,
+            direction=Message.DIR_OUTBOUND,
+            channel=ticket.channel,
         )
         result['summary'] = 'Subscription cancellation confirmed'
 
@@ -139,8 +141,15 @@ def execute_proposed_action(proposed_action, actor=None):
             author=actor,
             body='[Action Executed] Account update approved by support team.',
             is_internal=True,
+            direction=Message.DIR_INTERNAL,
+            channel='api',
         )
         result['summary'] = 'Account update approved'
+
+    # v5.0: Dispatch real HMAC-signed external connector webhooks
+    deliveries = dispatch_action_webhooks(proposed_action)
+    result['webhooks_triggered'] = len(deliveries)
+    result['webhooks_succeeded'] = sum(1 for d in deliveries if d.success)
 
     proposed_action.execution_result = result
     proposed_action.save(update_fields=['execution_result', 'updated_at'])
@@ -155,6 +164,8 @@ def execute_proposed_action(proposed_action, actor=None):
             'action_type': action_type,
             'amount': amount,
             'risk_level': proposed_action.risk_level,
+            'webhooks_triggered': result['webhooks_triggered'],
+            'webhooks_succeeded': result['webhooks_succeeded'],
         },
     )
     return result
@@ -216,10 +227,6 @@ def _extract_amount(text):
 
 
 def detect_and_propose_actions(ticket):
-    """
-    Lightweight intent + amount detector for incoming/existing tickets.
-    Creates guardrailed ProposedAction entries without requiring an external LLM key.
-    """
     messages_text = ' '.join(m.body for m in ticket.messages.filter(is_internal=False))
     combined = f'{ticket.subject} {messages_text}'.strip()
     lower = combined.lower()
@@ -272,7 +279,7 @@ def detect_and_propose_actions(ticket):
             propose_action(
                 ticket=ticket,
                 action_type=ProposedAction.TYPE_ESCALATE,
-                title=f'Escalate ticket priority to URGENT',
+                title='Escalate ticket priority to URGENT',
                 rationale='Detected critical severity keywords in ticket thread.',
                 payload={'target_priority': Ticket.PRIORITY_URGENT},
                 confidence=0.91,

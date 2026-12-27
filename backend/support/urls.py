@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from .views import (
+    ActionConnectorViewSet,
     ArticleViewSet,
     MacroViewSet,
     ProposedActionViewSet,
@@ -34,6 +35,7 @@ router.register('articles', ArticleViewSet, basename='article')
 router.register('macros', MacroViewSet, basename='macro')
 router.register('triggers', TriggerRuleViewSet, basename='trigger')
 router.register('actions', ProposedActionViewSet, basename='action')
+router.register('connectors', ActionConnectorViewSet, basename='connector')
 
 urlpatterns = [
     path('auth/signup/', SignupView.as_view(), name='signup'),

@@ -1,62 +1,86 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeft,
   BookOpen,
+  CheckCircle2,
+  Download,
   Lock,
+  Paperclip,
   Send,
+  ShieldAlert,
   Sparkles,
   ThumbsDown,
   ThumbsUp,
+  X,
+  XCircle,
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
 import {
   AIReplyResponse,
   Agent,
+  ProposedAction,
   Ticket,
+  approveAction,
   generateAiReply,
+  getActions,
   getAgents,
   getTicket,
   postTicketMessage,
+  proposeTicketActions,
+  rejectAction,
   submitAiFeedback,
   updateTicket,
 } from '@/lib/api';
 
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function TicketDetailPage({ ticketId }: { ticketId: string }) {
   const [ticket, setTicket] = useState<Ticket | null>(null);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [actions, setActions] = useState<ProposedAction[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
   const [replyBody, setReplyBody] = useState('');
   const [isInternal, setIsInternal] = useState(false);
+  const [files, setFiles] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [aiLoading, setAiLoading] = useState(false);
   const [aiReply, setAiReply] = useState<AIReplyResponse | null>(null);
+  const [scanningActions, setScanningActions] = useState(false);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
-  async function loadData() {
+  const loadData = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const [ticketData, agentData] = await Promise.all([
+      const [ticketData, agentData, actionData] = await Promise.all([
         getTicket(ticketId),
         getAgents(),
+        getActions(`?ticket=${ticketId}`),
       ]);
       setTicket(ticketData);
       setAgents(agentData);
+      setActions(actionData);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load ticket.');
     } finally {
       setLoading(false);
     }
-  }
+  }, [ticketId]);
 
   useEffect(() => {
     loadData();
-  }, [ticketId]);
+  }, [loadData]);
 
   async function handleUpdate(patch: Partial<Pick<Ticket, 'status' | 'priority' | 'assignee'>>) {
     if (!ticket) return;
@@ -71,13 +95,14 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
 
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
-    if (!ticket || !replyBody.trim()) return;
+    if (!ticket || (!replyBody.trim() && files.length === 0)) return;
     setSending(true);
     setError('');
     try {
       const msg = await postTicketMessage(ticket.id, {
-        body: replyBody.trim(),
+        body: replyBody.trim() || '(Attachment)',
         is_internal: isInternal,
+        files,
       });
       setTicket({
         ...ticket,
@@ -85,6 +110,8 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
         updated_at: msg.created_at,
       });
       setReplyBody('');
+      setFiles([]);
+      if (fileInputRef.current) fileInputRef.current.value = '';
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send message.');
     } finally {
@@ -105,6 +132,49 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
     }
   }
 
+  async function handleScanActions() {
+    if (!ticket) return;
+    setScanningActions(true);
+    setError('');
+    try {
+      const created = await proposeTicketActions(ticket.id);
+      setActions((prev) => [...created, ...prev]);
+      window.dispatchEvent(new Event('orbitdesk:org-updated'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to scan ticket for actions.');
+    } finally {
+      setScanningActions(false);
+    }
+  }
+
+  async function handleApproveAction(actionItem: ProposedAction) {
+    setBusyActionId(actionItem.id);
+    setError('');
+    try {
+      await approveAction(actionItem.id);
+      await loadData();
+      window.dispatchEvent(new Event('orbitdesk:org-updated'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Approval failed.');
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleRejectAction(actionItem: ProposedAction) {
+    setBusyActionId(actionItem.id);
+    setError('');
+    try {
+      const updated = await rejectAction(actionItem.id);
+      setActions((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      window.dispatchEvent(new Event('orbitdesk:org-updated'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Rejection failed.');
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
   async function handleFeedback(rating: 'up' | 'down') {
     if (!ticket || !aiReply) return;
     try {
@@ -114,25 +184,45 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
     }
   }
 
+  const pendingActions = actions.filter((a) => a.status === 'pending');
+
   return (
     <AppShell
       title={ticket ? ticket.subject : 'Ticket'}
-      subtitle={ticket ? `${ticket.requester_name} · ${ticket.requester_email}` : 'Loading conversation...'}
+      subtitle={
+        ticket
+          ? `${ticket.reference_code ? `[${ticket.reference_code}] ` : ''}${ticket.requester_name} · ${ticket.requester_email}`
+          : 'Loading conversation...'
+      }
       action={
         ticket ? (
-          <button
-            className="button button-primary"
-            onClick={handleGenerateAi}
-            disabled={aiLoading}
-          >
-            <Sparkles size={16} />
-            {aiLoading ? 'Drafting AI reply...' : 'Generate AI Reply'}
-          </button>
+          <div className="od-actions">
+            <button
+              className="button button-secondary"
+              onClick={handleScanActions}
+              disabled={scanningActions}
+            >
+              <ShieldAlert size={15} />
+              {scanningActions ? 'Scanning...' : 'Scan Actions'}
+            </button>
+            <button
+              className="button button-primary"
+              onClick={handleGenerateAi}
+              disabled={aiLoading}
+            >
+              <Sparkles size={16} />
+              {aiLoading ? 'Drafting AI reply...' : 'Generate AI Reply'}
+            </button>
+          </div>
         ) : null
       }
     >
       <div className="od-stack">
-        <Link href="/tickets" className="od-link" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, width: 'fit-content' }}>
+        <Link
+          href="/tickets"
+          className="od-link"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, width: 'fit-content' }}
+        >
           <ArrowLeft size={15} /> Back to tickets
         </Link>
 
@@ -152,19 +242,48 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
                   </div>
                 ) : (
                   ticket.messages.map((msg) => (
-                    <div key={msg.id} className={`od-thread-item ${msg.is_internal ? 'internal' : ''}`}>
+                    <div
+                      key={msg.id}
+                      className={`od-thread-item ${msg.is_internal ? 'internal' : ''}`}
+                    >
                       <div className="od-thread-head">
-                        <div className="od-actions">
+                        <div className="od-actions" style={{ flexWrap: 'wrap' }}>
                           <strong>{msg.author_name}</strong>
-                          {msg.is_internal && (
+                          {msg.is_internal ? (
                             <span className="od-badge open">
                               <Lock size={11} /> Internal note
+                            </span>
+                          ) : (
+                            <span className="od-badge pending" style={{ textTransform: 'uppercase' }}>
+                              {msg.direction === 'inbound' ? 'Inbound' : 'Outbound'} · {msg.channel || ticket.channel || 'api'}
+                            </span>
+                          )}
+                          {!msg.is_internal && msg.delivery_status && (
+                            <span className="od-muted" style={{ fontSize: 11 }}>
+                              ({msg.delivery_status})
                             </span>
                           )}
                         </div>
                         <span className="od-muted">{new Date(msg.created_at).toLocaleString()}</span>
                       </div>
                       <p className="od-thread-body">{msg.body}</p>
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+                          {msg.attachments.map((att) => (
+                            <a
+                              key={att.id}
+                              href={att.url || '#'}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="button button-secondary"
+                              style={{ fontSize: 12, padding: '5px 10px', textDecoration: 'none' }}
+                            >
+                              <Download size={13} />
+                              {att.filename} ({formatBytes(att.file_size)})
+                            </a>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   ))
                 )}
@@ -212,15 +331,32 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
 
                   {aiReply.citations.length > 0 && (
                     <div className="od-stack" style={{ gap: 8 }}>
-                      <span className="od-muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                      <span
+                        className="od-muted"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}
+                      >
                         <BookOpen size={13} /> CITED SOURCES
                       </span>
                       <div className="od-grid-2">
                         {aiReply.citations.map((cite) => (
-                          <div key={`${cite.article_id}-${cite.chunk_index}`} className="od-cite-card">
-                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
-                              <strong>[{cite.id}] {cite.title}</strong>
-                              <span className="od-muted" style={{ textTransform: 'uppercase' }}>{cite.source_type}</span>
+                          <div
+                            key={`${cite.article_id}-${cite.chunk_index}`}
+                            className="od-cite-card"
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                marginBottom: 4,
+                              }}
+                            >
+                              <strong>
+                                [{cite.id}] {cite.title}
+                              </strong>
+                              <span className="od-muted" style={{ textTransform: 'uppercase' }}>
+                                {cite.source_type}
+                              </span>
                             </div>
                             <span className="od-muted">{cite.excerpt}</span>
                           </div>
@@ -251,7 +387,7 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
                     className={`od-tab ${!isInternal ? 'active' : ''}`}
                     onClick={() => setIsInternal(false)}
                   >
-                    Public Reply
+                    Public Reply {ticket.channel === 'email' ? '(Threaded Email)' : ''}
                   </button>
                   <button
                     type="button"
@@ -274,8 +410,59 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
                   }
                 />
 
-                <div className="od-actions" style={{ justifyContent: 'flex-end' }}>
-                  <button type="submit" className="button button-primary" disabled={sending || !replyBody.trim()}>
+                {files.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    {files.map((f, idx) => (
+                      <span
+                        key={`${f.name}-${idx}`}
+                        className="od-badge pending"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                      >
+                        {f.name} ({formatBytes(f.size)})
+                        <button
+                          type="button"
+                          onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                          style={{
+                            border: 0,
+                            background: 'transparent',
+                            color: 'inherit',
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
+                        >
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="od-actions" style={{ justifyContent: 'space-between' }}>
+                  <div>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const selected = Array.from(e.target.files || []);
+                        if (selected.length > 0) setFiles((prev) => [...prev, ...selected]);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="button button-secondary"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <Paperclip size={15} /> Attach files
+                    </button>
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="button button-primary"
+                    disabled={sending || (!replyBody.trim() && files.length === 0)}
+                  >
                     <Send size={15} />
                     {sending ? 'Sending...' : isInternal ? 'Add Note' : 'Send Reply'}
                   </button>
@@ -283,56 +470,126 @@ export function TicketDetailPage({ ticketId }: { ticketId: string }) {
               </form>
             </div>
 
-            <div className="od-card od-stack">
-              <strong>Ticket Properties</strong>
+            <div className="od-stack">
+              <div className="od-card od-stack">
+                <strong>Ticket Properties</strong>
 
-              <label className="od-field">
-                Status
-                <select
-                  className="od-select"
-                  value={ticket.status}
-                  onChange={(e) => handleUpdate({ status: e.target.value as Ticket['status'] })}
+                <label className="od-field">
+                  Status
+                  <select
+                    className="od-select"
+                    value={ticket.status}
+                    onChange={(e) => handleUpdate({ status: e.target.value as Ticket['status'] })}
+                  >
+                    <option value="open">Open</option>
+                    <option value="pending">Pending</option>
+                    <option value="resolved">Resolved</option>
+                    <option value="closed">Closed</option>
+                  </select>
+                </label>
+
+                <label className="od-field">
+                  Priority
+                  <select
+                    className="od-select"
+                    value={ticket.priority}
+                    onChange={(e) =>
+                      handleUpdate({ priority: e.target.value as Ticket['priority'] })
+                    }
+                  >
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </label>
+
+                <label className="od-field">
+                  Assignee
+                  <select
+                    className="od-select"
+                    value={ticket.assignee ?? ''}
+                    onChange={(e) =>
+                      handleUpdate({ assignee: e.target.value ? Number(e.target.value) : null })
+                    }
+                  >
+                    <option value="">Unassigned</option>
+                    {agents.map((agent) => (
+                      <option key={agent.id} value={agent.id}>
+                        {agent.name} ({agent.role})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div
+                  style={{
+                    borderTop: '1px solid var(--border, rgba(255,255,255,0.08))',
+                    paddingTop: 12,
+                  }}
+                  className="od-muted"
                 >
-                  <option value="open">Open</option>
-                  <option value="pending">Pending</option>
-                  <option value="resolved">Resolved</option>
-                  <option value="closed">Closed</option>
-                </select>
-              </label>
+                  <div>Ref: {ticket.reference_code || '—'}</div>
+                  <div>Channel: {ticket.channel || 'api'}</div>
+                  <div>Created: {new Date(ticket.created_at).toLocaleString()}</div>
+                  <div>Updated: {new Date(ticket.updated_at).toLocaleString()}</div>
+                </div>
+              </div>
 
-              <label className="od-field">
-                Priority
-                <select
-                  className="od-select"
-                  value={ticket.priority}
-                  onChange={(e) => handleUpdate({ priority: e.target.value as Ticket['priority'] })}
-                >
-                  <option value="low">Low</option>
-                  <option value="medium">Medium</option>
-                  <option value="high">High</option>
-                  <option value="urgent">Urgent</option>
-                </select>
-              </label>
+              {/* Inline HITL Approvals Card */}
+              <div className="od-card od-stack">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong>AI Actions ({pendingActions.length} pending)</strong>
+                  <Link href="/approvals" className="od-link" style={{ fontSize: 12 }}>
+                    Open queue
+                  </Link>
+                </div>
 
-              <label className="od-field">
-                Assignee
-                <select
-                  className="od-select"
-                  value={ticket.assignee ?? ''}
-                  onChange={(e) => handleUpdate({ assignee: e.target.value ? Number(e.target.value) : null })}
-                >
-                  <option value="">Unassigned</option>
-                  {agents.map((agent) => (
-                    <option key={agent.id} value={agent.id}>
-                      {agent.name} ({agent.role})
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <div style={{ borderTop: '1px solid var(--border, rgba(255,255,255,0.08))', paddingTop: 12 }} className="od-muted">
-                <div>Created: {new Date(ticket.created_at).toLocaleString()}</div>
-                <div>Updated: {new Date(ticket.updated_at).toLocaleString()}</div>
+                {actions.length === 0 ? (
+                  <span className="od-muted" style={{ fontSize: 12 }}>
+                    No proposed actions yet. Click <strong>Scan Actions</strong> to detect refund/escalation intents.
+                  </span>
+                ) : (
+                  actions.slice(0, 4).map((act) => (
+                    <div
+                      key={act.id}
+                      style={{
+                        padding: 10,
+                        borderRadius: 10,
+                        border: '1px solid var(--border, rgba(255,255,255,0.08))',
+                        display: 'grid',
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>{act.title}</div>
+                      <div className="od-muted" style={{ fontSize: 11 }}>
+                        {act.risk_level.toUpperCase()} · {act.status.replaceAll('_', ' ')}
+                      </div>
+                      {act.status === 'pending' && (
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="button button-primary"
+                            style={{ flex: 1, fontSize: 12, padding: '5px 8px' }}
+                            disabled={busyActionId === act.id}
+                            onClick={() => handleApproveAction(act)}
+                          >
+                            <CheckCircle2 size={12} /> Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-secondary"
+                            style={{ flex: 1, fontSize: 12, padding: '5px 8px' }}
+                            disabled={busyActionId === act.id}
+                            onClick={() => handleRejectAction(act)}
+                          >
+                            <XCircle size={12} /> Reject
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </div>

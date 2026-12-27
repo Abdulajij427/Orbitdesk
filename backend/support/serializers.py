@@ -4,11 +4,14 @@ from rest_framework import serializers
 
 from .models import (
     AIReplyLog,
+    ActionConnector,
+    ActionDelivery,
     AuditLog,
     KnowledgeArticle,
     Macro,
     Membership,
     Message,
+    MessageAttachment,
     Organization,
     ProposedAction,
     TeamInvitation,
@@ -113,12 +116,7 @@ class TeamInviteCreateSerializer(serializers.Serializer):
         choices=[Membership.ROLE_AGENT, Membership.ROLE_ADMIN],
         default=Membership.ROLE_AGENT,
     )
-    password = serializers.CharField(
-        write_only=True,
-        min_length=8,
-        required=False,
-        allow_blank=True,
-    )
+    password = serializers.CharField(write_only=True, min_length=8, required=False, allow_blank=True)
 
 
 class SignupSerializer(serializers.Serializer):
@@ -158,13 +156,51 @@ class SignupSerializer(serializers.Serializer):
         return user
 
 
+class MessageAttachmentSerializer(serializers.ModelSerializer):
+    url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = MessageAttachment
+        fields = ['id', 'filename', 'content_type', 'file_size', 'url', 'uploaded_at']
+        read_only_fields = fields
+
+    def get_url(self, obj):
+        if not obj.file:
+            return None
+        request = self.context.get('request')
+        return request.build_absolute_uri(obj.file.url) if request else obj.file.url
+
+
 class MessageSerializer(serializers.ModelSerializer):
     author_name = serializers.SerializerMethodField()
+    attachments = MessageAttachmentSerializer(many=True, read_only=True)
 
     class Meta:
         model = Message
-        fields = ['id', 'author', 'author_name', 'body', 'is_internal', 'created_at']
-        read_only_fields = ['id', 'author', 'author_name', 'created_at']
+        fields = [
+            'id',
+            'author',
+            'author_name',
+            'body',
+            'is_internal',
+            'direction',
+            'channel',
+            'external_message_id',
+            'delivery_status',
+            'attachments',
+            'created_at',
+        ]
+        read_only_fields = [
+            'id',
+            'author',
+            'author_name',
+            'direction',
+            'channel',
+            'external_message_id',
+            'delivery_status',
+            'attachments',
+            'created_at',
+        ]
 
     def get_author_name(self, obj):
         if obj.author:
@@ -181,6 +217,8 @@ class TicketSerializer(serializers.ModelSerializer):
         model = Ticket
         fields = [
             'id',
+            'reference_code',
+            'external_thread_id',
             'subject',
             'requester_name',
             'requester_email',
@@ -199,6 +237,8 @@ class TicketSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             'id',
+            'reference_code',
+            'external_thread_id',
             'ai_resolved',
             'csat_rating',
             'csat_comment',
@@ -286,16 +326,7 @@ class AuditLogSerializer(serializers.ModelSerializer):
 class MacroSerializer(serializers.ModelSerializer):
     class Meta:
         model = Macro
-        fields = [
-            'id',
-            'name',
-            'body',
-            'set_status',
-            'set_priority',
-            'add_tag',
-            'is_active',
-            'created_at',
-        ]
+        fields = ['id', 'name', 'body', 'set_status', 'set_priority', 'add_tag', 'is_active', 'created_at']
         read_only_fields = ['id', 'created_at']
 
 
@@ -330,6 +361,7 @@ class TriggerRuleSerializer(serializers.ModelSerializer):
 
 class ProposedActionSerializer(serializers.ModelSerializer):
     ticket_subject = serializers.CharField(source='ticket.subject', read_only=True)
+    ticket_reference = serializers.CharField(source='ticket.reference_code', read_only=True)
     requester_name = serializers.CharField(source='ticket.requester_name', read_only=True)
     requester_email = serializers.CharField(source='ticket.requester_email', read_only=True)
     reviewed_by_name = serializers.SerializerMethodField()
@@ -340,6 +372,7 @@ class ProposedActionSerializer(serializers.ModelSerializer):
             'id',
             'ticket',
             'ticket_subject',
+            'ticket_reference',
             'requester_name',
             'requester_email',
             'action_type',
@@ -362,6 +395,7 @@ class ProposedActionSerializer(serializers.ModelSerializer):
         read_only_fields = [
             'id',
             'ticket_subject',
+            'ticket_reference',
             'requester_name',
             'requester_email',
             'risk_level',
@@ -381,3 +415,47 @@ class ProposedActionSerializer(serializers.ModelSerializer):
             return None
         full = f'{obj.reviewed_by.first_name} {obj.reviewed_by.last_name}'.strip()
         return full or obj.reviewed_by.username or obj.reviewed_by.email
+
+
+class ActionConnectorSerializer(serializers.ModelSerializer):
+    signing_secret_preview = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ActionConnector
+        fields = [
+            'id',
+            'name',
+            'connector_type',
+            'endpoint_url',
+            'signing_secret_preview',
+            'event_types',
+            'is_active',
+            'last_status_code',
+            'last_triggered_at',
+            'created_at',
+        ]
+        read_only_fields = ['id', 'signing_secret_preview', 'last_status_code', 'last_triggered_at', 'created_at']
+
+    def get_signing_secret_preview(self, obj):
+        s = obj.signing_secret or ''
+        return f'{s[:10]}...{s[-4:]}' if len(s) > 14 else '***'
+
+
+class ActionDeliverySerializer(serializers.ModelSerializer):
+    connector_name = serializers.CharField(source='connector.name', read_only=True)
+
+    class Meta:
+        model = ActionDelivery
+        fields = [
+            'id',
+            'connector',
+            'connector_name',
+            'proposed_action',
+            'idempotency_key',
+            'request_payload',
+            'response_status',
+            'response_body',
+            'success',
+            'created_at',
+        ]
+        read_only_fields = fields

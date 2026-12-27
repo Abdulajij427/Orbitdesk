@@ -39,17 +39,33 @@ export type UserProfile = {
   organization: Organization | null;
 };
 
+export type MessageAttachment = {
+  id: string;
+  filename: string;
+  content_type: string;
+  file_size: number;
+  url: string | null;
+  uploaded_at: string;
+};
+
 export type Message = {
   id: string;
   author: number | null;
   author_name: string;
   body: string;
   is_internal: boolean;
+  direction?: 'inbound' | 'outbound' | 'internal';
+  channel?: 'api' | 'portal' | 'email' | 'widget' | 'whatsapp';
+  external_message_id?: string;
+  delivery_status?: 'pending' | 'sent' | 'delivered' | 'failed';
+  attachments?: MessageAttachment[];
   created_at: string;
 };
 
 export type Ticket = {
   id: string;
+  reference_code?: string;
+  external_thread_id?: string;
   subject: string;
   requester_name: string;
   requester_email: string;
@@ -212,6 +228,7 @@ export type ProposedAction = {
   id: string;
   ticket: string;
   ticket_subject: string;
+  ticket_reference?: string;
   requester_name: string;
   requester_email: string;
   action_type:
@@ -236,6 +253,32 @@ export type ProposedAction = {
   review_note: string;
   created_at: string;
   updated_at: string;
+};
+
+export type ActionConnector = {
+  id: string;
+  name: string;
+  connector_type: 'slack' | 'stripe' | 'generic_webhook';
+  endpoint_url: string;
+  signing_secret_preview: string;
+  event_types: string[];
+  is_active: boolean;
+  last_status_code: number | null;
+  last_triggered_at: string | null;
+  created_at: string;
+};
+
+export type ActionDelivery = {
+  id: string;
+  connector: string;
+  connector_name: string;
+  proposed_action: string | null;
+  idempotency_key: string;
+  request_payload: Record<string, unknown>;
+  response_status: number | null;
+  response_body: string;
+  success: boolean;
+  created_at: string;
 };
 
 export function token(): string | null {
@@ -399,12 +442,23 @@ export async function downloadTicketsCsv(query = '') {
 
 export const postTicketMessage = (
   id: string,
-  data: { body: string; is_internal: boolean }
-) =>
-  api<Message>(`/tickets/${id}/messages/`, {
+  data: { body: string; is_internal: boolean; files?: File[] }
+) => {
+  if (data.files && data.files.length > 0) {
+    const formData = new FormData();
+    formData.append('body', data.body);
+    formData.append('is_internal', String(data.is_internal));
+    data.files.forEach((f) => formData.append('attachments', f));
+    return api<Message>(`/tickets/${id}/messages/`, {
+      method: 'POST',
+      body: formData,
+    });
+  }
+  return api<Message>(`/tickets/${id}/messages/`, {
     method: 'POST',
-    body: JSON.stringify(data),
+    body: JSON.stringify({ body: data.body, is_internal: data.is_internal }),
   });
+};
 
 export const generateAiReply = (id: string) =>
   api<AIReplyResponse>(`/tickets/${id}/ai_reply/`, { method: 'POST' });
@@ -462,10 +516,11 @@ export const deleteTrigger = (id: string) =>
   api<void>(`/triggers/${id}/`, { method: 'DELETE' });
 
 // OrbitDesk v4.0 — AI Action Engine & Human-in-the-Loop Approvals
-export const getActions = (statusFilter = '') =>
-  api<ProposedAction[]>(
-    statusFilter && statusFilter !== 'all' ? `/actions/?status=${statusFilter}` : '/actions/'
-  );
+export const getActions = (query = '') => {
+  if (!query || query === 'all') return api<ProposedAction[]>('/actions/');
+  if (query.startsWith('?')) return api<ProposedAction[]>(`/actions/${query}`);
+  return api<ProposedAction[]>(`/actions/?status=${query}`);
+};
 
 export const createProposedAction = (data: {
   ticket: string;
@@ -496,3 +551,30 @@ export const proposeTicketActions = (ticketId: string) =>
   api<ProposedAction[]>(`/tickets/${ticketId}/propose_actions/`, {
     method: 'POST',
   });
+
+// OrbitDesk v5.0 — Live External Action Connectors
+export const getConnectors = () => api<ActionConnector[]>('/connectors/');
+
+export const createConnector = (data: {
+  name: string;
+  connector_type: ActionConnector['connector_type'];
+  endpoint_url: string;
+  event_types?: string[];
+  is_active?: boolean;
+}) =>
+  api<ActionConnector>('/connectors/', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+export const updateConnector = (id: string, data: Partial<ActionConnector>) =>
+  api<ActionConnector>(`/connectors/${id}/`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+
+export const deleteConnector = (id: string) =>
+  api<void>(`/connectors/${id}/`, { method: 'DELETE' });
+
+export const testConnector = (id: string) =>
+  api<ActionDelivery>(`/connectors/${id}/test/`, { method: 'POST' });

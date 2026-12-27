@@ -1,12 +1,14 @@
 import csv
 import json
 import os
+import re
+import uuid
 from datetime import timedelta
 
 from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
-from django.core.mail import send_mail
+from django.core.mail import EmailMessage, send_mail
 from django.db.models import Case, IntegerField, Q, Value, When
 from django.http import HttpResponse, StreamingHttpResponse
 from django.utils import timezone
@@ -21,13 +23,17 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .actions_engine import detect_and_propose_actions, execute_proposed_action, propose_action
+from .connectors import dispatch_to_connector
 from .models import (
     AIReplyLog,
+    ActionConnector,
+    ActionDelivery,
     AuditLog,
     KnowledgeArticle,
     Macro,
     Membership,
     Message,
+    MessageAttachment,
     Organization,
     ProposedAction,
     TeamInvitation,
@@ -37,6 +43,8 @@ from .models import (
 from .rag import generate_cited_reply, index_article
 from .serializers import (
     AIReplyLogSerializer,
+    ActionConnectorSerializer,
+    ActionDeliverySerializer,
     AgentSerializer,
     ArticleSerializer,
     AuditLogSerializer,
@@ -54,6 +62,7 @@ from .serializers import (
 from .workflows import apply_macro_to_ticket, run_triggers_for_ticket
 
 User = get_user_model()
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 10 MB per file
 
 
 # ==================== Helpers ====================
@@ -129,6 +138,75 @@ def send_ticket_notification(ticket, subject, message_body):
         return False
 
 
+def send_threaded_outbound_email(ticket, msg, attachments=None):
+    """
+    Sends a threaded email reply with [OD-XXXX] reference + In-Reply-To headers + attachments.
+    Returns (external_message_id, delivery_status).
+    """
+    outbound_msg_id = f'<orbitdesk-{msg.id}@{ticket.organization.slug}.local>'
+    if not os.getenv('EMAIL_HOST', '').strip():
+        return outbound_msg_id, Message.DELIVERY_SENT
+
+    from_email = os.getenv('DEFAULT_FROM_EMAIL', f'support@{ticket.organization.slug}.orbitdesk.local')
+    headers = {'Message-ID': outbound_msg_id}
+    if ticket.external_thread_id:
+        headers['In-Reply-To'] = ticket.external_thread_id
+        headers['References'] = ticket.external_thread_id
+
+    subject = f'[{ticket.reference_code}] Re: {ticket.subject}'
+    email = EmailMessage(
+        subject=subject,
+        body=msg.body,
+        from_email=from_email,
+        to=[ticket.requester_email],
+        headers=headers,
+    )
+    for att in attachments or []:
+        try:
+            att.file.open('rb')
+            email.attach(att.filename, att.file.read(), att.content_type or 'application/octet-stream')
+            att.file.close()
+        except Exception:
+            continue
+
+    try:
+        email.send(fail_silently=False)
+        return outbound_msg_id, Message.DELIVERY_DELIVERED
+    except Exception:
+        return outbound_msg_id, Message.DELIVERY_FAILED
+
+
+def find_existing_ticket_for_email(org, from_email, subject, body, in_reply_to='', references=''):
+    # 1. Exact Message-ID header match
+    candidate_ids = [c.strip() for c in [in_reply_to] + (references or '').split() if c.strip()]
+    if candidate_ids:
+        matched_msg = (
+            Message.objects.select_related('ticket')
+            .filter(ticket__organization=org, external_message_id__in=candidate_ids)
+            .first()
+        )
+        if matched_msg:
+            return matched_msg.ticket
+
+    # 2. Reference code match like [OD-1234ABCD]
+    ref_match = re.search(r'(OD-[A-F0-9]{8})', f'{subject} {body}', flags=re.IGNORECASE)
+    if ref_match:
+        ref = ref_match.group(1).upper()
+        matched_ticket = Ticket.objects.filter(organization=org, reference_code=ref).first()
+        if matched_ticket:
+            return matched_ticket
+
+    # 3. Fallback: latest active ticket from same customer email with matching subject
+    if from_email and subject.lower().startswith('re:'):
+        return (
+            Ticket.objects.filter(organization=org, requester_email=from_email)
+            .exclude(status=Ticket.STATUS_CLOSED)
+            .order_by('-updated_at')
+            .first()
+        )
+    return None
+
+
 def maybe_auto_resolve_ticket(ticket):
     org = ticket.organization
     if not org.auto_resolve_enabled:
@@ -144,6 +222,8 @@ def maybe_auto_resolve_ticket(ticket):
             author=None,
             body=log.draft.strip(),
             is_internal=False,
+            direction=Message.DIR_OUTBOUND,
+            channel=ticket.channel,
         )
         tags = list(ticket.tags or [])
         if 'ai-resolved' not in tags:
@@ -508,13 +588,18 @@ class TicketViewSet(viewsets.ModelViewSet):
         org = organization_for(self.request.user)
         if not org:
             return Ticket.objects.none()
-        qs = Ticket.objects.filter(organization=org).select_related('assignee').prefetch_related('messages__author')
+        qs = (
+            Ticket.objects.filter(organization=org)
+            .select_related('assignee')
+            .prefetch_related('messages__author', 'messages__attachments')
+        )
         search = self.request.query_params.get('search', '').strip()
         status_filter = self.request.query_params.get('status', '').strip()
         priority_filter = self.request.query_params.get('priority', '').strip()
         if search:
             qs = qs.filter(
                 Q(subject__icontains=search)
+                | Q(reference_code__icontains=search)
                 | Q(requester_name__icontains=search)
                 | Q(requester_email__icontains=search)
             )
@@ -529,9 +614,16 @@ class TicketViewSet(viewsets.ModelViewSet):
         if not org:
             raise ValidationError({'detail': 'No organization found for this user.'})
         ticket = serializer.save(organization=org, assignee=self.request.user)
-        initial_body = self.request.data.get('body', '').strip()
+        initial_body = (self.request.data.get('body') or '').strip()
         if initial_body:
-            Message.objects.create(ticket=ticket, author=None, body=initial_body, is_internal=False)
+            Message.objects.create(
+                ticket=ticket,
+                author=None,
+                body=initial_body,
+                is_internal=False,
+                direction=Message.DIR_INBOUND,
+                channel=ticket.channel,
+            )
         run_triggers_for_ticket(ticket, initial_body=initial_body)
         if org.ai_actions_enabled:
             detect_and_propose_actions(ticket)
@@ -543,30 +635,64 @@ class TicketViewSet(viewsets.ModelViewSet):
             raise ValidationError({'assignee': 'Assignee must belong to your organization.'})
         serializer.save()
 
-    @action(detail=True, methods=['post'])
+    @action(detail=True, methods=['post'], parser_classes=[JSONParser, MultiPartParser, FormParser])
     def messages(self, request, pk=None):
         ticket = self.get_object()
-        serializer = MessageSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        msg = serializer.save(ticket=ticket, author=request.user)
+        body = (request.data.get('body') or '').strip()
+        raw_internal = request.data.get('is_internal', False)
+        is_internal = raw_internal in (True, 'true', 'True', '1', 1)
+
+        if not body and not request.FILES:
+            return Response({'detail': 'Message body or attachment is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        msg = Message.objects.create(
+            ticket=ticket,
+            author=request.user,
+            body=body or '(Attachment)',
+            is_internal=is_internal,
+            direction=Message.DIR_INTERNAL if is_internal else Message.DIR_OUTBOUND,
+            channel='api' if is_internal else ticket.channel,
+            delivery_status=Message.DELIVERY_SENT,
+        )
+
+        saved_attachments = []
+        uploaded_files = request.FILES.getlist('attachments') or request.FILES.getlist('file')
+        for f in uploaded_files:
+            if f.size > MAX_ATTACHMENT_BYTES:
+                continue
+            saved_attachments.append(
+                MessageAttachment.objects.create(
+                    message=msg,
+                    file=f,
+                    filename=f.name[:240],
+                    content_type=(getattr(f, 'content_type', '') or '')[:120],
+                    file_size=f.size,
+                )
+            )
+
+        if not is_internal and ticket.channel == 'email':
+            ext_id, deliv_status = send_threaded_outbound_email(ticket, msg, attachments=saved_attachments)
+            msg.external_message_id = ext_id
+            msg.delivery_status = deliv_status
+            msg.save(update_fields=['external_message_id', 'delivery_status'])
+            if not ticket.external_thread_id:
+                ticket.external_thread_id = ext_id
+                ticket.save(update_fields=['external_thread_id', 'updated_at'])
+
         ticket.save(update_fields=['updated_at'])
-        return Response(MessageSerializer(msg).data, status=status.HTTP_201_CREATED)
+        return Response(MessageSerializer(msg, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
     def apply_macro(self, request, pk=None):
         ticket = self.get_object()
         macro_id = request.data.get('macro_id')
-        macro = Macro.objects.filter(
-            id=macro_id,
-            organization=ticket.organization,
-            is_active=True,
-        ).first()
+        macro = Macro.objects.filter(id=macro_id, organization=ticket.organization, is_active=True).first()
         if not macro:
             return Response({'detail': 'Macro not found.'}, status=status.HTTP_404_NOT_FOUND)
         ticket, msg = apply_macro_to_ticket(ticket, macro, request.user)
         return Response({
-            'ticket': TicketSerializer(ticket).data,
-            'message': MessageSerializer(msg).data,
+            'ticket': TicketSerializer(ticket, context={'request': request}).data,
+            'message': MessageSerializer(msg, context={'request': request}).data,
         })
 
     @action(detail=True, methods=['post'])
@@ -632,14 +758,12 @@ class TicketViewSet(viewsets.ModelViewSet):
         new_priority = request.data.get('priority')
 
         if new_status:
-            valid_statuses = [choice[0] for choice in Ticket.STATUS_CHOICES]
-            if new_status not in valid_statuses:
+            if new_status not in [c[0] for c in Ticket.STATUS_CHOICES]:
                 return Response({'detail': 'Invalid status.'}, status=status.HTTP_400_BAD_REQUEST)
             updates['status'] = new_status
 
         if new_priority:
-            valid_priorities = [choice[0] for choice in Ticket.PRIORITY_CHOICES]
-            if new_priority not in valid_priorities:
+            if new_priority not in [c[0] for c in Ticket.PRIORITY_CHOICES]:
                 return Response({'detail': 'Invalid priority.'}, status=status.HTTP_400_BAD_REQUEST)
             updates['priority'] = new_priority
 
@@ -661,7 +785,7 @@ class TicketViewSet(viewsets.ModelViewSet):
 
         writer = csv.writer(response)
         writer.writerow([
-            'ID', 'Subject', 'Customer Name', 'Customer Email',
+            'Reference', 'ID', 'Subject', 'Customer Name', 'Customer Email',
             'Channel', 'Status', 'Priority', 'Assignee', 'Tags',
             'AI Resolved', 'CSAT', 'Created At', 'Updated At',
         ])
@@ -670,6 +794,7 @@ class TicketViewSet(viewsets.ModelViewSet):
             if t.assignee:
                 assignee_name = f'{t.assignee.first_name} {t.assignee.last_name}'.strip() or t.assignee.email
             writer.writerow([
+                t.reference_code,
                 str(t.id),
                 t.subject,
                 t.requester_name,
@@ -687,7 +812,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         return response
 
 
-# ==================== AI Action Engine & Approvals (OrbitDesk v4.0) ====================
+# ==================== AI Action Engine & Live Connectors ====================
 
 class ProposedActionViewSet(viewsets.ModelViewSet):
     serializer_class = ProposedActionSerializer
@@ -699,8 +824,11 @@ class ProposedActionViewSet(viewsets.ModelViewSet):
             return ProposedAction.objects.none()
         qs = ProposedAction.objects.filter(organization=org).select_related('ticket', 'reviewed_by')
         status_filter = self.request.query_params.get('status', '').strip()
+        ticket_filter = self.request.query_params.get('ticket', '').strip()
         if status_filter and status_filter != 'all':
             qs = qs.filter(status=status_filter)
+        if ticket_filter:
+            qs = qs.filter(ticket_id=ticket_filter)
         return qs
 
     def create(self, request, *args, **kwargs):
@@ -714,8 +842,7 @@ class ProposedActionViewSet(viewsets.ModelViewSet):
             return Response({'detail': 'Ticket not found in your workspace.'}, status=status.HTTP_404_NOT_FOUND)
 
         action_type = request.data.get('action_type') or ProposedAction.TYPE_REFUND
-        valid_types = [c[0] for c in ProposedAction.TYPE_CHOICES]
-        if action_type not in valid_types:
+        if action_type not in [c[0] for c in ProposedAction.TYPE_CHOICES]:
             return Response({'detail': 'Invalid action_type.'}, status=status.HTTP_400_BAD_REQUEST)
 
         title = (request.data.get('title') or '').strip()
@@ -730,9 +857,8 @@ class ProposedActionViewSet(viewsets.ModelViewSet):
             except (TypeError, ValueError):
                 return Response({'detail': 'Amount must be a valid number.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        raw_conf = request.data.get('confidence', 0.82)
         try:
-            confidence = max(0.0, min(1.0, float(raw_conf)))
+            confidence = max(0.0, min(1.0, float(request.data.get('confidence', 0.82))))
         except (TypeError, ValueError):
             confidence = 0.82
 
@@ -751,10 +877,7 @@ class ProposedActionViewSet(viewsets.ModelViewSet):
     def approve(self, request, pk=None):
         pa = self.get_object()
         if pa.status != ProposedAction.STATUS_PENDING:
-            return Response(
-                {'detail': f'Action is already {pa.status}.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return Response({'detail': f'Action is already {pa.status}.'}, status=status.HTTP_400_BAD_REQUEST)
         note = (request.data.get('review_note') or '').strip()
         pa.status = ProposedAction.STATUS_APPROVED
         pa.reviewed_by = request.user
@@ -768,10 +891,7 @@ class ProposedActionViewSet(viewsets.ModelViewSet):
     def reject(self, request, pk=None):
         pa = self.get_object()
         if pa.status != ProposedAction.STATUS_PENDING:
-            return Response(
-                {'detail': f'Action is already {pa.status}.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            return Response({'detail': f'Action is already {pa.status}.'}, status=status.HTTP_400_BAD_REQUEST)
         note = (request.data.get('review_note') or '').strip()
         pa.status = ProposedAction.STATUS_REJECTED
         pa.reviewed_by = request.user
@@ -783,6 +903,51 @@ class ProposedActionViewSet(viewsets.ModelViewSet):
             'note': note,
         })
         return Response(ProposedActionSerializer(pa).data)
+
+    @action(detail=True, methods=['get'])
+    def deliveries(self, request, pk=None):
+        pa = self.get_object()
+        qs = ActionDelivery.objects.select_related('connector').filter(proposed_action=pa)
+        return Response(ActionDeliverySerializer(qs, many=True).data)
+
+
+class ActionConnectorViewSet(viewsets.ModelViewSet):
+    serializer_class = ActionConnectorSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        org = organization_for(self.request.user)
+        if not org:
+            return ActionConnector.objects.none()
+        return ActionConnector.objects.filter(organization=org)
+
+    def perform_create(self, serializer):
+        org, _ = require_org_manager(self.request.user)
+        connector = serializer.save(organization=org)
+        log_audit(org, self.request.user, 'connector.created', connector.name, {
+            'type': connector.connector_type,
+        })
+
+    def perform_update(self, serializer):
+        org, _ = require_org_manager(self.request.user)
+        connector = serializer.save()
+        log_audit(org, self.request.user, 'connector.updated', connector.name)
+
+    def perform_destroy(self, instance):
+        org, _ = require_org_manager(self.request.user)
+        name = instance.name
+        instance.delete()
+        log_audit(org, self.request.user, 'connector.deleted', name)
+
+    @action(detail=True, methods=['post'])
+    def test(self, request, pk=None):
+        connector = self.get_object()
+        delivery = dispatch_to_connector(
+            connector,
+            event_name='connector.test_ping',
+            data={'title': 'OrbitDesk v5.0 Live Connector Test', 'ticket_reference': 'OD-TESTPING'},
+        )
+        return Response(ActionDeliverySerializer(delivery).data)
 
 
 # ==================== Knowledge Base ====================
@@ -847,7 +1012,7 @@ class ArticleViewSet(viewsets.ModelViewSet):
         return Response(ArticleSerializer(article, context={'request': request}).data)
 
 
-# ==================== Workflows (OrbitDesk v2.0) ====================
+# ==================== Workflows ====================
 
 class MacroViewSet(viewsets.ModelViewSet):
     serializer_class = MacroSerializer
@@ -1037,11 +1202,11 @@ def dashboard(request):
         },
         'trend_7d': trend_7d,
         'agent_workload': agent_workload,
-        'recent_tickets': TicketSerializer(qs[:5], many=True).data,
+        'recent_tickets': TicketSerializer(qs[:5], many=True, context={'request': request}).data,
     })
 
 
-# ==================== Omnichannel Portal, CSAT & Webhooks (OrbitDesk v3.0) ====================
+# ==================== Omnichannel Portal, CSAT & 2-Way Threaded Webhooks ====================
 
 @api_view(['GET'])
 @permission_classes([permissions.AllowAny])
@@ -1049,11 +1214,7 @@ def public_portal_info(request, slug):
     org = Organization.objects.filter(slug=slug).first()
     if not org:
         return Response({'detail': 'Support portal not found.'}, status=status.HTTP_404_NOT_FOUND)
-    return Response({
-        'name': org.name,
-        'slug': org.slug,
-        'brand_color': org.brand_color,
-    })
+    return Response({'name': org.name, 'slug': org.slug, 'brand_color': org.brand_color})
 
 
 @api_view(['POST'])
@@ -1073,13 +1234,9 @@ def public_portal_submit(request, slug):
         channel = 'portal'
 
     if not subject or not requester_name or not requester_email or not body:
-        return Response(
-            {'detail': 'Subject, name, email, and message are required.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+        return Response({'detail': 'Subject, name, email, and message are required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    valid_priorities = [choice[0] for choice in Ticket.PRIORITY_CHOICES]
-    if priority not in valid_priorities:
+    if priority not in [c[0] for c in Ticket.PRIORITY_CHOICES]:
         priority = Ticket.PRIORITY_MEDIUM
 
     assignee = pick_round_robin_assignee(org)
@@ -1093,7 +1250,14 @@ def public_portal_submit(request, slug):
         channel=channel,
         tags=[channel],
     )
-    Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
+    Message.objects.create(
+        ticket=ticket,
+        author=None,
+        body=body,
+        is_internal=False,
+        direction=Message.DIR_INBOUND,
+        channel=channel,
+    )
     run_triggers_for_ticket(ticket, initial_body=body)
     if org.ai_actions_enabled:
         detect_and_propose_actions(ticket)
@@ -1101,13 +1265,13 @@ def public_portal_submit(request, slug):
     log_audit(org, None, f'ticket.{channel}_created', ticket.subject, {'requester': requester_email})
     send_ticket_notification(
         ticket,
-        f'[{org.name}] Ticket received: {ticket.subject}',
-        f'Hi {requester_name},\n\nWe received your request (Ticket #{str(ticket.id)[:8]}). Our team will reply soon.\n\n— {org.name} Support',
+        f'[{ticket.reference_code}] {org.name}: {ticket.subject}',
+        f'Hi {requester_name},\n\nWe received your request ({ticket.reference_code}). Reply to this email to add updates.\n\n— {org.name} Support',
     )
 
     return Response({
         'id': str(ticket.id),
-        'reference': str(ticket.id)[:8].upper(),
+        'reference': ticket.reference_code,
         'subject': ticket.subject,
         'status': ticket.status,
         'ai_resolved': ticket.ai_resolved,
@@ -1133,36 +1297,70 @@ def inbound_email_webhook(request, slug):
     from_name = (request.data.get('from_name') or '').strip() or (from_email.split('@')[0] if from_email else 'Customer')
     subject = (request.data.get('subject') or 'Support email').strip()
     body = (request.data.get('body') or '').strip()
+    message_id = (request.data.get('message_id') or '').strip() or f'<inbound-{uuid.uuid4()}@email.local>'
+    in_reply_to = (request.data.get('in_reply_to') or '').strip()
+    references = (request.data.get('references') or '').strip()
 
     if not from_email or not body:
         return Response({'detail': 'from_email and body are required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    assignee = pick_round_robin_assignee(org)
-    ticket = Ticket.objects.create(
-        organization=org,
-        subject=subject[:240],
-        requester_name=from_name[:160],
-        requester_email=from_email,
-        priority=Ticket.PRIORITY_MEDIUM,
-        assignee=assignee,
+    existing_ticket = find_existing_ticket_for_email(org, from_email, subject, body, in_reply_to, references)
+    threaded = existing_ticket is not None
+
+    if threaded:
+        ticket = existing_ticket
+        if ticket.status in (Ticket.STATUS_PENDING, Ticket.STATUS_RESOLVED):
+            ticket.status = Ticket.STATUS_OPEN
+            ticket.save(update_fields=['status', 'updated_at'])
+        else:
+            ticket.save(update_fields=['updated_at'])
+        assignee = ticket.assignee
+    else:
+        assignee = pick_round_robin_assignee(org)
+        ticket = Ticket.objects.create(
+            organization=org,
+            external_thread_id=message_id,
+            subject=subject[:240],
+            requester_name=from_name[:160],
+            requester_email=from_email,
+            priority=Ticket.PRIORITY_MEDIUM,
+            assignee=assignee,
+            channel='email',
+            tags=['email'],
+        )
+
+    msg = Message.objects.create(
+        ticket=ticket,
+        author=None,
+        body=body,
+        is_internal=False,
+        direction=Message.DIR_INBOUND,
         channel='email',
-        tags=['email'],
+        external_message_id=message_id,
+        delivery_status=Message.DELIVERY_DELIVERED,
     )
-    Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
-    run_triggers_for_ticket(ticket, initial_body=body)
+
+    if not threaded:
+        run_triggers_for_ticket(ticket, initial_body=body)
     if org.ai_actions_enabled:
         detect_and_propose_actions(ticket)
-    ai_log = maybe_auto_resolve_ticket(ticket)
-    log_audit(org, None, 'ticket.email_ingested', ticket.subject, {'from': from_email})
+    ai_log = maybe_auto_resolve_ticket(ticket) if not threaded else None
+    log_audit(org, None, 'ticket.email_threaded' if threaded else 'ticket.email_ingested', ticket.subject, {
+        'from': from_email,
+        'reference': ticket.reference_code,
+    })
 
     return Response({
         'id': str(ticket.id),
+        'reference': ticket.reference_code,
+        'threaded': threaded,
+        'message_id': str(msg.id),
         'subject': ticket.subject,
         'assignee_id': assignee.id if assignee else None,
         'status': ticket.status,
         'ai_resolved': ticket.ai_resolved,
         'ai_reply': ai_log.draft if ai_log else None,
-    }, status=status.HTTP_201_CREATED)
+    }, status=status.HTTP_200_OK if threaded else status.HTTP_201_CREATED)
 
 
 @api_view(['POST'])
@@ -1186,30 +1384,62 @@ def whatsapp_webhook(request, slug):
         return Response({'detail': 'from and body are required.'}, status=status.HTTP_400_BAD_REQUEST)
 
     safe_email = f"{sender_phone.replace('+', '').replace(' ', '')}@whatsapp.orbitdesk.local"
-    assignee = pick_round_robin_assignee(org)
-    ticket = Ticket.objects.create(
-        organization=org,
-        subject=f'WhatsApp: {body[:60]}',
-        requester_name=sender_name[:160],
-        requester_email=safe_email,
-        priority=Ticket.PRIORITY_MEDIUM,
-        assignee=assignee,
-        channel='whatsapp',
-        tags=['whatsapp'],
+    existing_ticket = (
+        Ticket.objects.filter(organization=org, requester_email=safe_email, channel='whatsapp')
+        .exclude(status=Ticket.STATUS_CLOSED)
+        .order_by('-updated_at')
+        .first()
     )
-    Message.objects.create(ticket=ticket, author=None, body=body, is_internal=False)
-    run_triggers_for_ticket(ticket, initial_body=body)
+    threaded = existing_ticket is not None
+
+    if threaded:
+        ticket = existing_ticket
+        if ticket.status in (Ticket.STATUS_PENDING, Ticket.STATUS_RESOLVED):
+            ticket.status = Ticket.STATUS_OPEN
+            ticket.save(update_fields=['status', 'updated_at'])
+        else:
+            ticket.save(update_fields=['updated_at'])
+    else:
+        assignee = pick_round_robin_assignee(org)
+        ticket = Ticket.objects.create(
+            organization=org,
+            external_thread_id=f'wa:{sender_phone}',
+            subject=f'WhatsApp: {body[:60]}',
+            requester_name=sender_name[:160],
+            requester_email=safe_email,
+            priority=Ticket.PRIORITY_MEDIUM,
+            assignee=assignee,
+            channel='whatsapp',
+            tags=['whatsapp'],
+        )
+
+    Message.objects.create(
+        ticket=ticket,
+        author=None,
+        body=body,
+        is_internal=False,
+        direction=Message.DIR_INBOUND,
+        channel='whatsapp',
+        delivery_status=Message.DELIVERY_DELIVERED,
+    )
+    if not threaded:
+        run_triggers_for_ticket(ticket, initial_body=body)
     if org.ai_actions_enabled:
         detect_and_propose_actions(ticket)
-    ai_log = maybe_auto_resolve_ticket(ticket)
-    log_audit(org, None, 'ticket.whatsapp_ingested', ticket.subject, {'from': sender_phone})
+    ai_log = maybe_auto_resolve_ticket(ticket) if not threaded else None
+    log_audit(org, None, 'ticket.whatsapp_threaded' if threaded else 'ticket.whatsapp_ingested', ticket.subject, {
+        'from': sender_phone,
+        'reference': ticket.reference_code,
+    })
 
     return Response({
         'id': str(ticket.id),
+        'reference': ticket.reference_code,
+        'threaded': threaded,
         'status': ticket.status,
         'ai_resolved': ticket.ai_resolved,
         'ai_reply': ai_log.draft if ai_log else None,
-    }, status=status.HTTP_201_CREATED)
+    }, status=status.HTTP_200_OK if threaded else status.HTTP_201_CREATED)
 
 
 @api_view(['POST'])

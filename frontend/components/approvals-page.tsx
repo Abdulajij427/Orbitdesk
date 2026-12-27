@@ -4,22 +4,31 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
+  PlugZap,
   Plus,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import { AppShell } from "./app-shell";
 import {
   approveAction,
+  createConnector,
   createProposedAction,
+  deleteConnector,
   getActions,
+  getConnectors,
   getMe,
   getTickets,
   rejectAction,
+  testConnector,
+  updateConnector,
   updateOrganization,
+  type ActionConnector,
   type Organization,
   type ProposedAction,
   type Ticket,
@@ -40,6 +49,7 @@ const STATUS_LABELS: Record<ProposedAction["status"], string> = {
 
 export function ApprovalsPage() {
   const [actions, setActions] = useState<ProposedAction[]>([]);
+  const [connectors, setConnectors] = useState<ActionConnector[]>([]);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [org, setOrg] = useState<Organization | null>(null);
   const [filter, setFilter] = useState<"all" | ProposedAction["status"]>("pending");
@@ -65,14 +75,21 @@ export function ApprovalsPage() {
   const [newRationale, setNewRationale] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
+  // Connector form
+  const [connName, setConnName] = useState("");
+  const [connType, setConnType] = useState<ActionConnector["connector_type"]>("slack");
+  const [connUrl, setConnUrl] = useState("");
+  const [creatingConn, setCreatingConn] = useState(false);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const [meRes, allActions, ticketList] = await Promise.all([
+      const [meRes, allActions, ticketList, connList] = await Promise.all([
         getMe(),
         getActions("all"),
         getTickets(),
+        getConnectors(),
       ]);
       setOrg(meRes.organization);
       if (meRes.organization) {
@@ -82,6 +99,7 @@ export function ApprovalsPage() {
       }
       setActions(allActions);
       setTickets(ticketList);
+      setConnectors(connList);
       if (ticketList.length > 0 && !newTicketId) {
         setNewTicketId(ticketList[0].id);
       }
@@ -181,6 +199,66 @@ export function ApprovalsPage() {
     }
   }
 
+  async function handleCreateConnector(e: React.FormEvent) {
+    e.preventDefault();
+    if (!connName.trim() || !connUrl.trim()) return;
+    setCreatingConn(true);
+    setError("");
+    try {
+      const created = await createConnector({
+        name: connName.trim(),
+        connector_type: connType,
+        endpoint_url: connUrl.trim(),
+        is_active: true,
+      });
+      setConnectors((prev) => [created, ...prev]);
+      setConnName("");
+      setConnUrl("");
+      notify(`Connector "${created.name}" added.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add connector.");
+    } finally {
+      setCreatingConn(false);
+    }
+  }
+
+  async function handleToggleConnector(c: ActionConnector) {
+    try {
+      const updated = await updateConnector(c.id, { is_active: !c.is_active });
+      setConnectors((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update connector.");
+    }
+  }
+
+  async function handleTestConnector(c: ActionConnector) {
+    setBusyId(c.id);
+    setError("");
+    try {
+      const deliv = await testConnector(c.id);
+      notify(
+        deliv.success
+          ? `Ping OK (${deliv.response_status}) for ${c.name}`
+          : `Ping failed (${deliv.response_status ?? "network"}) for ${c.name}`
+      );
+      setConnectors(await getConnectors());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Test ping failed.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDeleteConnector(c: ActionConnector) {
+    try {
+      await deleteConnector(c.id);
+      setConnectors((prev) => prev.filter((x) => x.id !== c.id));
+      notify(`Removed connector "${c.name}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove connector.");
+    }
+  }
+
   const pendingCount = actions.filter((a) => a.status === "pending").length;
   const autoCount = actions.filter((a) => a.status === "auto_executed").length;
   const approvedCount = actions.filter((a) => a.status === "approved").length;
@@ -192,7 +270,7 @@ export function ApprovalsPage() {
   return (
     <AppShell
       title="Action approvals"
-      subtitle="Human-in-the-loop safety queue and guardrails for AI-proposed actions."
+      subtitle="Human-in-the-loop safety queue, guardrails, and live HMAC webhook connectors."
       action={
         <button
           type="button"
@@ -284,7 +362,7 @@ export function ApprovalsPage() {
               <ShieldCheck size={17} /> Guardrails & HITL Policy
             </div>
             <small style={{ opacity: 0.72 }}>
-              High-risk actions (cancellations, account changes) and amounts above the cap always pause for approval.
+              High-risk actions and amounts above the cap always pause for explicit approval.
             </small>
           </div>
 
@@ -304,7 +382,7 @@ export function ApprovalsPage() {
                 checked={requireApproval}
                 onChange={(e) => setRequireApproval(e.target.checked)}
               />
-              Always require human approval
+              Always require approval
             </label>
 
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
@@ -361,8 +439,7 @@ export function ApprovalsPage() {
         </div>
       ) : visibleActions.length === 0 ? (
         <div className="card" style={{ padding: 28, textAlign: "center", opacity: 0.75 }}>
-          No actions in this view yet. Create a ticket mentioning a refund/cancellation or click{" "}
-          <strong>Propose action</strong> to test guardrails.
+          No actions in this view yet. Click <strong>Propose action</strong> to test guardrails.
         </div>
       ) : (
         <div style={{ display: "grid", gap: 12 }}>
@@ -410,6 +487,7 @@ export function ApprovalsPage() {
                     <div style={{ fontSize: 13, opacity: 0.8 }}>
                       Ticket:{" "}
                       <Link href={`/tickets/${item.ticket}`} style={{ textDecoration: "underline" }}>
+                        {item.ticket_reference ? `[${item.ticket_reference}] ` : ""}
                         {item.ticket_subject}
                       </Link>{" "}
                       ({item.requester_name})
@@ -485,6 +563,110 @@ export function ApprovalsPage() {
           })}
         </div>
       )}
+
+      {/* Live External Action Connectors */}
+      <div className="card" style={{ padding: 20, marginTop: 28 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+          <PlugZap size={18} />
+          <h3 style={{ margin: 0 }}>Live External Action Connectors (Signed Webhooks)</h3>
+        </div>
+        <p style={{ margin: "0 0 14px", fontSize: 13, opacity: 0.75 }}>
+          Whenever an action is approved or auto-executed, OrbitDesk fires an HMAC-SHA256 signed POST with an idempotency key to your active connectors (Slack, Stripe, or custom APIs).
+        </p>
+
+        <form
+          onSubmit={handleCreateConnector}
+          style={{ display: "grid", gridTemplateColumns: "1fr 180px 1.6fr auto", gap: 10, marginBottom: 16 }}
+        >
+          <input
+            className="od-input"
+            placeholder="Connector name (e.g., Ops Slack)"
+            value={connName}
+            onChange={(e) => setConnName(e.target.value)}
+            required
+          />
+          <select
+            className="od-input"
+            value={connType}
+            onChange={(e) => setConnType(e.target.value as ActionConnector["connector_type"])}
+          >
+            <option value="slack">Slack Webhook</option>
+            <option value="stripe">Stripe Webhook</option>
+            <option value="generic_webhook">Generic Signed Webhook</option>
+          </select>
+          <input
+            className="od-input"
+            type="url"
+            placeholder="https://hooks.slack.com/services/..."
+            value={connUrl}
+            onChange={(e) => setConnUrl(e.target.value)}
+            required
+          />
+          <button type="submit" className="button button-primary" disabled={creatingConn}>
+            {creatingConn ? "Adding..." : "Add connector"}
+          </button>
+        </form>
+
+        {connectors.length === 0 ? (
+          <div style={{ fontSize: 13, opacity: 0.7 }}>
+            No live connectors configured yet.
+          </div>
+        ) : (
+          <div style={{ display: "grid", gap: 10 }}>
+            {connectors.map((c) => (
+              <div
+                key={c.id}
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 12,
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: "12px 14px",
+                  borderRadius: 10,
+                  border: "1px solid var(--border, rgba(255,255,255,0.08))",
+                }}
+              >
+                <div>
+                  <strong>{c.name}</strong>{" "}
+                  <span style={{ fontSize: 12, opacity: 0.7 }}>({c.connector_type})</span>
+                  <div style={{ fontSize: 12, opacity: 0.72 }}>{c.endpoint_url}</div>
+                  <div style={{ fontSize: 11, opacity: 0.6 }}>
+                    Secret: {c.signing_secret_preview} · Last status:{" "}
+                    {c.last_status_code ?? "never triggered"}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => handleToggleConnector(c)}
+                  >
+                    {c.is_active ? "Active" : "Paused"}
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    disabled={busyId === c.id}
+                    onClick={() => handleTestConnector(c)}
+                  >
+                    <Send size={13} /> Test ping
+                  </button>
+                  <button
+                    type="button"
+                    className="od-icon-btn"
+                    title="Delete connector"
+                    onClick={() => handleDeleteConnector(c)}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Propose Action Modal */}
       {modalOpen && (
